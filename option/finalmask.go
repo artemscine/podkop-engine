@@ -4,6 +4,8 @@ package option
 // Xray's finalmask (streamSettings.finalmask) puts them: they change how the bytes go over
 // the wire, not the bytes. Only the masks the server does not see are taken: "fragment".
 // Through a detour an outbound opens no connection of its own, and the masks do nothing.
+// The list is chained as Xray chains it: the first mask takes the writes first, the last
+// one is nearest to the socket.
 type FinalMaskOptions struct {
 	TCP []FinalMaskTCPOptions `json:"tcp,omitempty"`
 }

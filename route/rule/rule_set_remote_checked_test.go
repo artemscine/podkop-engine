@@ -65,5 +65,5 @@ func TestRemoteRuleSetNotModifiedKeepsTheTimeOnly(t *testing.T) {
 	next.loadCached()
 	require.True(t, next.lastUpdated.Equal(cache.checked["test"]))
 	require.Equal(t, `"v1"`, next.lastEtag)
-	require.NotNil(t, next.rules)
+	require.NotEmpty(t, next.content.Load().rules)
 }

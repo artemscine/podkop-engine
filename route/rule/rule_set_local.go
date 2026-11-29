@@ -16,7 +16,6 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service/filemanager"
@@ -30,12 +29,11 @@ type LocalRuleSet struct {
 	ctx        context.Context
 	logger     logger.Logger
 	tag        string
-	access     sync.RWMutex
-	rules      []adapter.HeadlessRule
-	closed     bool
-	metadata   adapter.RuleSetMetadata
+	content    atomic.Pointer[ruleSetContent]
 	fileFormat string
 	watcher    *fswatch.Watcher
+	access     sync.Mutex
+	closed     bool
 	callbacks  list.List[adapter.RuleSetUpdateCallback]
 	refs       atomic.Int32
 }
@@ -84,22 +82,7 @@ func (s *LocalRuleSet) Name() string {
 }
 
 func (s *LocalRuleSet) String() string {
-	return strings.Join(F.MapToString(s.currentRules()), " ")
-}
-
-// currentRules reads the rules under the lock that reloadRules swaps them under: the file
-// watcher reloads a local set while connections match it.
-func (s *LocalRuleSet) currentRules() []adapter.HeadlessRule {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return s.rules
-}
-
-// dropRules forgets the rules, under the same lock.
-func (s *LocalRuleSet) dropRules() {
-	s.access.Lock()
-	s.rules = nil
-	s.access.Unlock()
+	return s.content.Load().String()
 }
 
 func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -168,14 +151,14 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 	if err != nil {
 		return err
 	}
+	// under the lock Close takes: a reload does not give a closed set its rules back
 	s.access.Lock()
 	if s.closed {
 		// a reload the watcher had already started when the set was closed
 		s.access.Unlock()
 		return nil
 	}
-	s.rules = rules
-	s.metadata = metadata
+	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
 	for _, callback := range callbacks {
@@ -185,15 +168,11 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 }
 
 func (s *LocalRuleSet) Metadata() adapter.RuleSetMetadata {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return s.metadata
+	return s.content.Load().metadata
 }
 
 func (s *LocalRuleSet) ExtractIPSet() []*netipx.IPSet {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return common.FlatMap(s.rules, extractIPSetFromRule)
+	return common.FlatMap(s.content.Load().rules, extractIPSetFromRule)
 }
 
 func (s *LocalRuleSet) IncRef() {
@@ -208,7 +187,7 @@ func (s *LocalRuleSet) DecRef() {
 
 func (s *LocalRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.dropRules()
+		dropRules(&s.content)
 	}
 }
 
@@ -228,15 +207,15 @@ func (s *LocalRuleSet) Close() error {
 	err := common.Close(common.PtrOrNil(s.watcher))
 	s.access.Lock()
 	s.closed = true
-	s.rules = nil
+	s.content.Store(&ruleSetContent{})
 	s.access.Unlock()
 	return err
 }
 
 func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {
-	return matchAnyHeadlessRule(s.currentRules(), metadata)
+	return s.content.Load().Match(metadata)
 }
 
-func (s *LocalRuleSet) mergeableRule() *DefaultHeadlessRule {
-	return mergeableRuleIn(s.currentRules())
+func (s *LocalRuleSet) loadContent() *ruleSetContent {
+	return s.content.Load()
 }

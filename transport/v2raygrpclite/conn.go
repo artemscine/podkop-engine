@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/common/readwait"
@@ -33,6 +34,8 @@ type GunConn struct {
 	cancel        context.CancelFunc
 	readRemaining uint64
 	onClose       func()
+	access        sync.Mutex
+	closed        bool
 }
 
 func newGunConn(reader io.Reader, writer io.Writer, flusher http.Flusher) *GunConn {
@@ -53,19 +56,27 @@ func newLateGunConn(writer io.Writer, cancel context.CancelFunc) *GunConn {
 }
 
 func (c *GunConn) setup(reader io.Reader, err error) {
-	if reader != nil {
-		c.rawReader = reader
-		c.reader = std_bufio.NewReader(reader)
-	}
-	c.err = err
-	if err != nil {
-		// the client has closed the request-body pipe with the error; cancel the request
-		// too, so that the transport lets its goroutine go
-		if c.cancel != nil {
+	c.access.Lock()
+	closed := c.closed
+	if closed {
+		c.err = net.ErrClosed
+	} else {
+		if reader != nil {
+			c.rawReader = reader
+			c.reader = std_bufio.NewReader(reader)
+		}
+		c.err = err
+		if err != nil && c.cancel != nil {
+			// the client has closed the request-body pipe with the error; cancel the request
+			// too, so that the transport lets its goroutine go
 			c.cancel()
 		}
 	}
 	close(c.create)
+	c.access.Unlock()
+	if closed {
+		common.Close(reader)
+	}
 }
 
 func (c *GunConn) Read(b []byte) (n int, err error) {
@@ -176,16 +187,14 @@ func (c *GunConn) FrontHeadroom() int {
 }
 
 func (c *GunConn) Close() error {
-	var reader io.Reader
-	if c.create != nil {
-		select {
-		case <-c.create:
-			reader = c.rawReader
-		default:
-		}
-	} else {
-		reader = c.rawReader
+	c.access.Lock()
+	if c.closed {
+		c.access.Unlock()
+		return net.ErrClosed
 	}
+	c.closed = true
+	reader := c.rawReader
+	c.access.Unlock()
 	err := common.Close(reader, c.writer)
 	if c.cancel != nil {
 		c.cancel()

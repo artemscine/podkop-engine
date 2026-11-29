@@ -37,5 +37,5 @@ func (s *RemoteRuleSet) FetchForTest(ctx context.Context, isStart bool) error {
 
 // RulesForTest is the number of the rules the set has.
 func (s *RemoteRuleSet) RulesForTest() int {
-	return len(s.currentRules())
+	return len(s.content.Load().rules)
 }

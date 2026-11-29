@@ -161,7 +161,7 @@ func TestURLTestRoundsWhereMonitorSeesNoRoute(t *testing.T) {
 	paused.set(true)
 	group.watchPause(paused)
 	group.interval = 200 * time.Millisecond
-	group.started = true
+	group.started.Store(true)
 	group.lastActive.Store(time.Now())
 	t.Cleanup(func() { group.Close() })
 
@@ -226,7 +226,7 @@ func TestURLTestProbesWhereMonitorSeesNoRoute(t *testing.T) {
 	paused.set(true)
 	group.watchPause(paused)
 	group.interval = 200 * time.Millisecond
-	group.started = true
+	group.started.Store(true)
 	group.lastActive.Store(time.Now())
 	// the round at start has just failed
 	group.lastRound.Store(int64(time.Since(group.epoch)))

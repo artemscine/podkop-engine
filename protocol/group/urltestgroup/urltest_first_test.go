@@ -379,7 +379,7 @@ func TestIdleGroupRoundAtFirstConnection(t *testing.T) {
 		s.group.links = linkList(link)
 		s.group.interval, s.group.idleTimeout = interval, interval
 		s.group.watchPause(&testPause{})
-		s.group.started = true
+		s.group.started.Store(true)
 		idleSince := time.Now().Add(-2 * interval)
 		s.group.lastActive.Store(idleSince)
 		s.group.lastRound.Store(int64(idleSince.Sub(s.group.epoch)))

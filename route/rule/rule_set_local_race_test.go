@@ -43,7 +43,9 @@ func TestLocalRuleSetMatchWhileReloading(t *testing.T) {
 				metadata := adapter.InboundContext{Domain: "www.example.com", Destination: M.ParseSocksaddr("1.2.3.4:443")}
 				s.Match(&metadata)
 				_ = s.String()
-				_ = s.mergeableRule()
+				_ = s.Metadata()
+				_ = s.ExtractIPSet()
+				_ = s.loadContent().mergeableRule()
 			}
 		}()
 	}

@@ -23,7 +23,7 @@ import (
 // and keeps the first that a server takes and the path lets through:
 //
 //  1. the configured fingerprint without its X25519MLKEM768 key share, as stock sing-box
-//     sends it under REALITY;
+//     sent it under REALITY up to 1.14.4;
 //  2. firefox, with the key share: REALITY servers since Xray-core v26.9.8 refuse a
 //     ClientHello without it (they answer it as a stranger's);
 //  3. the configured fingerprint as it is.

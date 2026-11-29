@@ -108,7 +108,7 @@ func TestRemoteRuleSetBodyLoads(t *testing.T) {
 		set.ctx = context.Background()
 		set.options.Format = C.RuleSetFormatSource
 		require.NoError(t, set.fetch(context.Background(), false), "chunked=%v", chunked)
-		require.Len(t, set.currentRules(), 1)
+		require.Len(t, set.content.Load().rules, 1)
 		server.Close()
 	}
 }

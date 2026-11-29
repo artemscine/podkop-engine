@@ -29,6 +29,7 @@ type fakeStorage struct {
 	resetError  error
 	saves       int
 	onSave      func() // runs while a save is on its way to the storage
+	onReset     func() // runs while a reset is on its way to the storage
 }
 
 func newFakeStorage() *fakeStorage {
@@ -105,19 +106,25 @@ func (f *fakeStorage) FakeIPSaveChanges(puts map[netip.Addr]string, deletes []ne
 	return nil
 }
 
-func (f *fakeStorage) FakeIPGeneration() uint64 {
+func (f *fakeStorage) FakeIPGeneration() any {
 	f.access.Lock()
 	defer f.access.Unlock()
 	return f.generation
 }
 
+// FakeIPReset is the reset of the cache file (upstream's): the records and the position of
+// a clean stop go, the position saved ahead stays.
 func (f *fakeStorage) FakeIPReset() error {
+	if f.onReset != nil {
+		f.onReset()
+	}
 	f.access.Lock()
 	defer f.access.Unlock()
 	if f.resetError != nil {
 		return f.resetError
 	}
 	clear(f.table)
+	f.cleanKey = nil
 	return nil
 }
 
@@ -687,9 +694,44 @@ func TestReset(t *testing.T) {
 	require.Equal(t, 0, storage.records())
 	_, loaded := store.Lookup(old)
 	require.False(t, loaded)
+	saves := storage.saves
 	require.Equal(t, address("198.18.0.4"), mustCreate(t, store, "a.test"), "clients may still hold the old addresses")
+	require.Equal(t, saves+1, storage.saves, "the reserve is saved again before the next new name")
+	require.Equal(t, address("198.18.4.3"), storage.cursor.Inet4Current)
 	require.NoError(t, store.save(saveRequest{}))
 	require.Equal(t, 1, storage.records())
+
+	// without a storage
+	store = newTestStore(t, nil, "198.18.0.0/15", "")
+	old = mustCreate(t, store, "a.test")
+	require.NoError(t, store.Reset())
+	_, loaded = store.Lookup(old)
+	require.False(t, loaded)
+	require.Equal(t, address("198.18.0.3"), mustCreate(t, store, "a.test"))
+}
+
+// A name given an address while the storage is reset was asked after the flush: it keeps
+// its record, and the record is saved.
+func TestNameGivenOutDuringResetKeepsItsRecord(t *testing.T) {
+	t.Parallel()
+	storage := newFakeStorage()
+	store := newTestStore(t, storage, "198.18.0.0/15", "")
+	old := mustCreate(t, store, "old.test")
+	require.NoError(t, store.save(saveRequest{}))
+	var during netip.Addr
+	storage.onReset = func() {
+		during = mustCreate(t, store, "during.test")
+	}
+	require.NoError(t, store.Reset())
+	_, loaded := store.Lookup(old)
+	require.False(t, loaded)
+	domain, loaded := store.Lookup(during)
+	require.True(t, loaded)
+	require.Equal(t, "during.test", domain)
+	require.Equal(t, during, mustCreate(t, store, "during.test"))
+	require.NoError(t, store.save(saveRequest{}))
+	require.Equal(t, 1, storage.records())
+	require.Equal(t, "during.test", storage.domainOf(during))
 }
 
 func TestIPv6Range(t *testing.T) {

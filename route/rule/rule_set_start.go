@@ -3,6 +3,7 @@ package rule
 import (
 	"context"
 	"os"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/service"
 )
@@ -31,4 +32,21 @@ func remoteStartEmpty(ctx context.Context) bool {
 // ruleSetStartEmpty is what the environment tells. A variable for the tests.
 var ruleSetStartEmpty = func() bool {
 	return os.Getenv("SING_BOX_RULE_SET_START_EMPTY") != ""
+}
+
+// dropRules lets the rules of a set no rule uses go (memory), as upstream's Cleanup does, but keeps
+// its metadata: a program that embeds the box reads what a list holds also of a list no rule uses
+// (podkop-exp: whether it has addresses for the firewall, of the lists of a rule that is off), as
+// it could before upstream kept the rules and the metadata together (f0fbf236f). A content stored
+// meanwhile is not overwritten with an older metadata.
+func dropRules(content *atomic.Pointer[ruleSetContent]) {
+	for {
+		current := content.Load()
+		if current.rules == nil {
+			return
+		}
+		if content.CompareAndSwap(current, &ruleSetContent{metadata: current.metadata}) {
+			return
+		}
+	}
 }

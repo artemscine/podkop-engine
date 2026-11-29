@@ -14,7 +14,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-// Masks are the masks of one outbound, in the order of its options.
+// Masks are the masks of one outbound, in the order of its options (the first one outermost).
 type Masks struct {
 	fragments []*fragment
 }
@@ -40,14 +40,18 @@ func New(options *option.FinalMaskOptions) (*Masks, error) {
 	return masks, nil
 }
 
-// Client puts the masks on a TCP connection the outbound opened: the first mask of the list
-// is the one nearest to the socket, as in Xray.
+// Client puts the masks on a TCP connection the outbound opened. As in Xray (NewFinalMask
+// reverses the list before it wraps the connection), the last mask of the list is the one
+// nearest to the socket and the first one takes the writes first: [tlshello, 1-1] cuts the
+// ClientHello into records and then the first write, those records, into pieces, while
+// [1-1, tlshello] cuts the hello into pieces that tlshello then leaves alone (no piece is a
+// whole record).
 func (m *Masks) Client(conn net.Conn) net.Conn {
 	if m == nil {
 		return conn
 	}
-	for _, mask := range m.fragments {
-		conn = newFragmentConn(conn, mask)
+	for index := len(m.fragments) - 1; index >= 0; index-- {
+		conn = newFragmentConn(conn, m.fragments[index])
 	}
 	return conn
 }

@@ -217,8 +217,8 @@ func utlsFallbackEnabled(ctx context.Context) bool {
 // newUTLSFallback makes the fallback of a client with the fingerprint configured (of the ID
 // configuredID), nil when it is off. Its candidates, each once:
 //
-//  1. the configured fingerprint without its X25519MLKEM768 key share, as stock sing-box sends
-//     it under REALITY (a fingerprint without the key share as it is): a small ClientHello
+//  1. the configured fingerprint without its X25519MLKEM768 key share, as stock sing-box sent
+//     it under REALITY up to 1.14.4 (a fingerprint without the key share as it is): a small ClientHello
 //     that the DPI freezing chrome under bursts of connections lets through, and that every
 //     server takes but a REALITY server since Xray-core v26.9.8;
 //  2. firefox with the key share, which such a server takes and that DPI lets through;

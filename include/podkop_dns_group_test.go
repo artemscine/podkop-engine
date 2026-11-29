@@ -40,7 +40,8 @@ func TestPodkopDNSGroup(t *testing.T) {
 		message string
 	}{
 		{`{"type": "udp", "tag": "a", "server": "1.1.1.1"}, {"type": "group", "tag": "dns-server", "servers": ["a", "missing"]}`,
-			"server missing of group dns-server not found"},
+			// since 1.14.5 the box checks the references of DNS servers itself, before the group does
+			"dependency[missing] not found for server[dns-server]"},
 		{`{"type": "udp", "tag": "a", "server": "1.1.1.1"}, {"type": "fakeip", "tag": "f", "inet4_range": "198.18.0.0/15"}, {"type": "group", "tag": "dns-server", "servers": ["a", "f"]}`,
 			"server f of group dns-server is of the type fakeip"},
 		{`{"type": "udp", "tag": "a", "server": "1.1.1.1"}, {"type": "group", "tag": "inner", "servers": ["a"]}, {"type": "group", "tag": "dns-server", "servers": ["a", "inner"]}`,

@@ -31,7 +31,7 @@ func TestRemoteRuleSetClosedStopsReading(t *testing.T) {
 		ruleSet := &RemoteRuleSet{ctx: ctx, tag: "big", options: option.RuleSet{Format: format}}
 		cancel()
 		require.ErrorIs(t, ruleSet.commitBytes([]byte(content)), context.Canceled, format)
-		require.Nil(t, ruleSet.rules, format)
+		require.Nil(t, ruleSet.content.Load(), format)
 	}
 }
 

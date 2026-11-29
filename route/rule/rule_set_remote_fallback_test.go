@@ -50,7 +50,7 @@ func TestRemoteRuleSetFetchFallback(t *testing.T) {
 		{tag: "via-b", client: last},
 	}
 	require.NoError(t, set.fetch(context.Background(), false))
-	require.Len(t, set.currentRules(), 1)
+	require.Len(t, set.content.Load().rules, 1)
 	require.EqualValues(t, 1, asked.Load())
 	require.False(t, lastAsked.Load())
 }
@@ -78,7 +78,7 @@ func TestRemoteRuleSetFetchFallbackAfterStall(t *testing.T) {
 	set.httpClient = &http.Client{Transport: &http.Transport{}}
 	set.fallbacks = []ruleSetFallback{{tag: "via-a", client: &http.Client{Transport: &http.Transport{}}}}
 	require.NoError(t, set.fetch(context.Background(), false))
-	require.Len(t, set.currentRules(), 1)
+	require.Len(t, set.content.Load().rules, 1)
 }
 
 // When no way brings the list, the error tells what each of them met.
@@ -95,5 +95,5 @@ func TestRemoteRuleSetFetchFallbackAllFail(t *testing.T) {
 	for _, text := range []string{"direct refused", "http_client[via-a]", "a refused", "http_client[via-b]", "b refused"} {
 		require.Contains(t, err.Error(), text)
 	}
-	require.Empty(t, set.currentRules())
+	require.Empty(t, set.content.Load().rules)
 }

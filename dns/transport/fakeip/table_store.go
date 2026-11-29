@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"maps"
 	"math"
 	"net/netip"
 	"slices"
@@ -49,9 +50,10 @@ type tableStorage interface {
 	// in one transaction. clean: the store stops, the position is exact and is also
 	// written where older versions read it.
 	FakeIPSaveChanges(puts map[netip.Addr]string, deletes []netip.Addr, metadata *adapter.FakeIPMetadata, clean bool) error
-	// FakeIPGeneration changes when the storage lost its content (a damaged cache file
-	// is recreated).
-	FakeIPGeneration() uint64
+	// FakeIPGeneration returns a value that changes when the storage lost its content (a
+	// damaged cache file is recreated, or could not be). Values are compared with ==; the
+	// store keeps the last one it saw.
+	FakeIPGeneration() any
 	FakeIPReset() error
 }
 
@@ -354,7 +356,7 @@ type TableStore struct {
 
 	storage    tableStorage // nil: nothing is saved
 	saveAccess sync.Mutex   // one write to the storage at a time
-	generation uint64
+	generation any
 	// the last write to the storage failed: queries do not wait for it, see allocate
 	storageFailed bool
 
@@ -617,6 +619,13 @@ const (
 )
 
 func (s *TableStore) allocate(p *pool, domain string) (netip.Addr, int, error) {
+	// read before the pools are locked: the cache file locks its database while it
+	// recreates it, and the pools are not held for that
+	var generation any
+	saved := s.storage != nil
+	if saved {
+		generation = s.storage.FakeIPGeneration()
+	}
 	s.access.Lock()
 	defer s.access.Unlock()
 	if r := p.byName[domain]; r != nil {
@@ -629,8 +638,7 @@ func (s *TableStore) allocate(p *pool, domain string) (netip.Addr, int, error) {
 	if p.full() {
 		return netip.Addr{}, needRoom, nil
 	}
-	saved := s.storage != nil
-	if saved && s.storage.FakeIPGeneration() != s.generation {
+	if saved && generation != s.generation {
 		// the cache file was recreated: nothing is given out until it has the table and
 		// the reserve again
 		return netip.Addr{}, needReserve, nil
@@ -702,27 +710,51 @@ func (s *TableStore) Lookup(address netip.Addr) (string, bool) {
 	return r.domain, true
 }
 
-// Reset forgets every address. The allocation position stays: clients may still hold the
-// addresses given out so far.
+// Reset forgets every address given out before it is called. The allocation position
+// stays: clients may still hold the addresses given out so far.
 func (s *TableStore) Reset() error {
 	s.saveAccess.Lock()
 	defer s.saveAccess.Unlock()
-	if s.storage != nil {
-		// first: if it fails, the memory still agrees with the storage
-		err := s.storage.FakeIPReset()
-		if err != nil {
-			return err
+	s.access.Lock()
+	if s.storage == nil {
+		defer s.access.Unlock()
+		for _, p := range s.pools() {
+			clear(p.byName)
+			clear(p.byOffset)
+			p.expired = nil
 		}
+		return nil
+	}
+	// The storage is reset first: if that fails, the memory still agrees with it. Queries
+	// are answered meanwhile; a name given an address while the storage is reset keeps it,
+	// and its record is saved after the reset (no save runs before: saveAccess).
+	forget := make([][]*record, 0, 2)
+	for _, p := range s.pools() {
+		forget = append(forget, slices.Collect(maps.Values(p.byOffset)))
+	}
+	s.access.Unlock()
+	err := s.storage.FakeIPReset()
+	if err != nil {
+		return err
 	}
 	s.access.Lock()
 	defer s.access.Unlock()
-	for _, p := range s.pools() {
-		clear(p.byName)
-		clear(p.byOffset)
-		p.dirty = nil
+	for i, p := range s.pools() {
+		for _, r := range forget[i] {
+			if p.byOffset[r.offset] == r {
+				p.remove(r)
+			}
+		}
+		p.dirty = slices.DeleteFunc(p.dirty, func(r *record) bool { return p.byOffset[r.offset] != r })
 		p.expired = nil
+		// the storage has none of them now
 		p.forgotten = nil
+		// the reserve is saved again before the next new name: which buckets the reset
+		// of the cache file removes is upstream's choice (today it keeps the cursor)
+		p.reserved = false
+		p.budget = 0
 	}
+	s.signal()
 	return nil
 }
 
@@ -753,8 +785,8 @@ func (s *TableStore) save(request saveRequest) error {
 	}
 	pools := s.pools()
 	if generation != s.generation {
-		// the cache file was damaged and is recreated: the table and the reserve go there
-		// again
+		// the cache file was damaged and is recreated (or could not be, and the writes
+		// fail until the store stops): the table and the reserve go there again
 		s.generation = generation
 		var count int
 		for _, p := range pools {
@@ -771,7 +803,7 @@ func (s *TableStore) save(request saveRequest) error {
 			}
 			count += len(p.dirty)
 		}
-		s.logger.Warn("fakeip: the cache file was recreated, saving ", count, " addresses again")
+		s.logger.Warn("fakeip: the cache file was reset, saving ", count, " addresses again")
 	}
 	if request.reserve || request.room != nil {
 		needed := request.room != nil && request.room.full()
@@ -981,9 +1013,10 @@ func (s *TableStore) sweep() {
 
 // savePending tells whether there is something to save.
 func (s *TableStore) savePending() bool {
+	generation := s.storage.FakeIPGeneration()
 	s.access.RLock()
 	defer s.access.RUnlock()
-	if s.storage.FakeIPGeneration() != s.generation {
+	if generation != s.generation {
 		return true
 	}
 	for _, p := range s.pools() {

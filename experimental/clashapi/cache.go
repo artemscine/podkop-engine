@@ -20,19 +20,17 @@ func cacheRouter(ctx context.Context) http.Handler {
 
 func flushFakeip(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var err error
-		// the store keeps the map in memory: resetting the cache file alone would leave
-		// it answering
-		transportManager := service.FromContext[adapter.DNSTransportManager](ctx)
-		if transportManager != nil && transportManager.FakeIP() != nil {
-			err = transportManager.FakeIP().Store().Reset()
-		} else if cacheFile := service.FromContext[adapter.CacheFile](ctx); cacheFile != nil {
-			err = cacheFile.FakeIPReset()
-		}
-		if err != nil {
-			render.Status(r, http.StatusInternalServerError)
-			render.JSON(w, r, newError(err.Error()))
-			return
+		for _, transport := range service.FromContext[adapter.DNSTransportManager](ctx).Transports() {
+			fakeIPTransport, isFakeIP := transport.(adapter.FakeIPTransport)
+			if !isFakeIP {
+				continue
+			}
+			err := fakeIPTransport.Store().Reset()
+			if err != nil {
+				render.Status(r, http.StatusInternalServerError)
+				render.JSON(w, r, newError(err.Error()))
+				return
+			}
 		}
 		render.NoContent(w, r)
 	}

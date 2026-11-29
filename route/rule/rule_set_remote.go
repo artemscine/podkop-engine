@@ -27,7 +27,6 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
@@ -56,15 +55,14 @@ type RemoteRuleSet struct {
 	// outbounds (adapter.HTTPDownloaders)
 	fallbacks      []ruleSetFallback
 	downloader     adapter.HTTPDownloader
-	access         sync.RWMutex
-	rules          []adapter.HeadlessRule
-	metadata       adapter.RuleSetMetadata
+	content        atomic.Pointer[ruleSetContent]
 	lastUpdated    time.Time
 	lastEtag       string
 	startedEmpty   bool
-	contentUnknown bool
+	contentUnknown atomic.Bool
 	cacheFile      adapter.CacheFile
 	pauseManager   pause.Manager
+	access         sync.Mutex
 	callbacks      list.List[adapter.RuleSetUpdateCallback]
 	refs           atomic.Int32
 	// the updater's own: whether the last fetch loaded a list, and the failed updates
@@ -90,7 +88,7 @@ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag stri
 		initialPath, _ = filepath.Abs(initialPath)
 	}
 	url := strings.ReplaceAll(options.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag)
-	return &RemoteRuleSet{
+	ruleSet := &RemoteRuleSet{
 		ctx:            ctx,
 		cancel:         cancel,
 		outbound:       service.FromContext[adapter.OutboundManager](ctx),
@@ -102,7 +100,9 @@ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag stri
 		options:        options,
 		updateInterval: updateInterval,
 		pauseManager:   service.FromContext[pause.Manager](ctx),
-	}, nil
+	}
+	ruleSet.content.Store(&ruleSetContent{})
+	return ruleSet, nil
 }
 
 func (s *RemoteRuleSet) Name() string {
@@ -110,22 +110,7 @@ func (s *RemoteRuleSet) Name() string {
 }
 
 func (s *RemoteRuleSet) String() string {
-	return strings.Join(F.MapToString(s.currentRules()), " ")
-}
-
-// currentRules reads the rules under the lock that loadBytes swaps them under: since the
-// start deadline (podkop-engine) a set routinely gets its rules while connections match it.
-func (s *RemoteRuleSet) currentRules() []adapter.HeadlessRule {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return s.rules
-}
-
-// dropRules forgets the rules, under the same lock.
-func (s *RemoteRuleSet) dropRules() {
-	s.access.Lock()
-	s.rules = nil
-	s.access.Unlock()
+	return s.content.Load().String()
 }
 
 func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -219,31 +204,26 @@ func (s *RemoteRuleSet) startWithNothingLoaded(ctx context.Context) {
 }
 
 // startEmpty marks a set that starts without content; the updater fetches it at once
-// and then retries with a backoff until the first download succeeds.
+// and then retries with a backoff until the first download succeeds. contentUnknown stays set
+// until a list is in the content (commitBytes).
 func (s *RemoteRuleSet) startEmpty() {
 	s.startedEmpty = true
 	// The DNS router decides its rule mode from the metadata of the referenced sets
 	// when it starts, right after this. Until the content is known, report it as
 	// mixed (domains and IP CIDRs): that is the only answer every later content is
 	// compatible with under the DNS router's update validator.
-	s.access.Lock()
-	s.contentUnknown = true
-	s.access.Unlock()
+	s.contentUnknown.Store(true)
 }
 
 func (s *RemoteRuleSet) Metadata() adapter.RuleSetMetadata {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	if s.contentUnknown {
+	if s.contentUnknown.Load() {
 		return adapter.RuleSetMetadata{ContainsIPCIDRRule: true, ContainsNonIPCIDRRule: true}
 	}
-	return s.metadata
+	return s.content.Load().metadata
 }
 
 func (s *RemoteRuleSet) ExtractIPSet() []*netipx.IPSet {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return common.FlatMap(s.rules, extractIPSetFromRule)
+	return common.FlatMap(s.content.Load().rules, extractIPSetFromRule)
 }
 
 func (s *RemoteRuleSet) IncRef() {
@@ -258,7 +238,7 @@ func (s *RemoteRuleSet) DecRef() {
 
 func (s *RemoteRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.dropRules()
+		dropRules(&s.content)
 	}
 }
 
@@ -335,12 +315,15 @@ func (s *RemoteRuleSet) commitBytes(content []byte) error {
 	if err != nil {
 		return err
 	}
-	s.access.Lock()
-	s.metadata = metadata
-	s.rules = rules
-	s.contentUnknown = false
-	s.access.Unlock()
+	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+	// after the content: Metadata must not report the empty content in between
+	s.contentUnknown.Store(false)
 	s.contentSize.Store(int64(len(content)))
+	if s.ctx.Err() != nil {
+		// closed while it parsed: Close may have dropped the content before this stored it
+		s.content.Store(&ruleSetContent{})
+		return s.ctx.Err()
+	}
 	return nil
 }
 
@@ -361,9 +344,9 @@ func (r contextReader) Read(p []byte) (int, error) {
 // notifyUpdated runs the callbacks of a new content. A download calls it once the content
 // is saved to the cache file as well: a callback may read the set from there.
 func (s *RemoteRuleSet) notifyUpdated() {
-	s.access.RLock()
+	s.access.Lock()
 	callbacks := s.callbacks.Array()
-	s.access.RUnlock()
+	s.access.Unlock()
 	for _, callback := range callbacks {
 		callback(s)
 	}
@@ -385,9 +368,7 @@ func (s *RemoteRuleSet) updateOnce() bool {
 		s.logger.Info("fetch rule-set ", s.tag, ": succeeded after ", s.failures, " failed attempts")
 		s.failures = 0
 	}
-	if s.refs.Load() == 0 {
-		s.dropRules()
-	}
+	s.Cleanup()
 	return s.fetchLoaded
 }
 
@@ -739,15 +720,17 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
 }
 
 func (s *RemoteRuleSet) Close() error {
-	s.dropRules()
+	// cancel first: a parse that stores its content after this sees the end of ctx and drops
+	// it again (commitBytes)
 	s.cancel()
+	s.content.Store(&ruleSetContent{})
 	return nil
 }
 
 func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
-	return matchAnyHeadlessRule(s.currentRules(), metadata)
+	return s.content.Load().Match(metadata)
 }
 
-func (s *RemoteRuleSet) mergeableRule() *DefaultHeadlessRule {
-	return mergeableRuleIn(s.currentRules())
+func (s *RemoteRuleSet) loadContent() *ruleSetContent {
+	return s.content.Load()
 }

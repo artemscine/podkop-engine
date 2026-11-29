@@ -208,10 +208,16 @@ func (s *URLTest) AttachConnection(closer io.Closer) func() {
 	return s.group.interruptGroup.Add(closer, true)
 }
 
-func (s *URLTest) References() []string {
+// References are the outbounds the group dials through now, for the reference manager, which
+// keeps their idle connections (and the DNS servers of their domain_resolver): the choice for
+// TCP and for UDP, a fallback when it is the choice, and the members of a balance in use. The
+// other outbounds and fallbacks are its Dependencies (the order of the start, the check of a
+// configuration); a round dials them for a moment only, as upstream's group. The group names no
+// DNS server itself.
+func (s *URLTest) References() (outbounds []string, dnsServers []string) {
 	group := s.group
 	if group == nil {
-		return nil
+		return nil, nil
 	}
 	var references []string
 	selectedTCP, selectedUDP := group.selectedOutboundTCP.Load(), group.selectedOutboundUDP.Load()
@@ -228,7 +234,7 @@ func (s *URLTest) References() []string {
 			references = append(references, tag)
 		}
 	}
-	return references
+	return references, nil
 }
 
 func (s *URLTest) URLTest(ctx context.Context) (map[string]uint16, error) {
@@ -389,7 +395,7 @@ type URLTestGroup struct {
 	updateAccess                 sync.Mutex
 	ticker                       *time.Ticker
 	close                        chan struct{}
-	started                      bool
+	started                      atomic.Bool // set under access by PostStart, read by Touch before the lock
 	lastActive                   common.TypedValue[time.Time]
 	lastUse                      common.TypedValue[time.Time] // of a connection that is no test (used)
 	usedSince                    common.TypedValue[time.Time] // when the group came into use last (used)
@@ -484,7 +490,7 @@ func (g *URLTestGroup) PostStart() {
 	if g.closed.Load() {
 		return
 	}
-	g.started = true
+	g.started.Store(true)
 	g.lastActive.Store(time.Now())
 	if g.hotStart {
 		go g.checkUntested()
@@ -494,7 +500,7 @@ func (g *URLTestGroup) PostStart() {
 }
 
 func (g *URLTestGroup) Touch() {
-	if !g.started {
+	if !g.started.Load() {
 		return
 	}
 	g.access.Lock()

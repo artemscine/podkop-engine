@@ -57,16 +57,11 @@ func applyTLSSpoof(conn net.Conn, spoof string, method tlsspoof.Method) (net.Con
 	return tlsspoof.NewConn(conn, method, spoof)
 }
 
-func NewDialerFromOptions(ctx context.Context, logger logger.ContextLogger, dialer N.Dialer, serverAddress string, options option.OutboundTLSOptions) (N.Dialer, error) {
-	if !options.Enabled {
+func NewDialerFromOptions(dialer N.Dialer, options ClientOptions) (N.Dialer, error) {
+	if !options.Options.Enabled {
 		return dialer, nil
 	}
-	config, err := NewClientWithOptions(ClientOptions{
-		Context:       ctx,
-		Logger:        logger,
-		ServerAddress: serverAddress,
-		Options:       options,
-	})
+	config, err := NewClientWithOptions(options)
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +84,8 @@ type ClientOptions struct {
 	Options              option.OutboundTLSOptions
 	AllowEmptyServerName bool
 	KTLSCompatible       bool
+	DomainResolver       *option.DomainResolveOptions
+	DirectResolver       bool
 }
 
 func NewClientWithOptions(options ClientOptions) (Config, error) {
@@ -115,9 +112,9 @@ func NewClientWithOptions(options ClientOptions) (Config, error) {
 	if options.Options.Reality != nil && options.Options.Reality.Enabled {
 		return newRealityClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
 	} else if options.Options.UTLS != nil && options.Options.UTLS.Enabled {
-		return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
+		return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver)
 	}
-	return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
+	return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver)
 }
 
 func ClientHandshake(ctx context.Context, conn net.Conn, config Config) (Conn, error) {
@@ -182,7 +179,25 @@ func (d *defaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 }
 
 func (d *defaultDialer) DialTLSContext(ctx context.Context, destination M.Socksaddr) (Conn, error) {
-	return d.dialContext(ctx, destination, true)
+	tlsConn, err := d.dialContext(ctx, destination, d.config)
+	if err == nil {
+		return tlsConn, nil
+	}
+	var echErr *tls.ECHRejectionError
+	if !errors.As(err, &echErr) || len(echErr.RetryConfigList) == 0 {
+		return nil, err
+	}
+	retryConfig := d.config.Clone()
+	echTarget := retryConfig
+	if kTLSConfig, isKTLS := echTarget.(*KTLSClientConfig); isKTLS {
+		echTarget = kTLSConfig.Config
+	}
+	echConfig, isECH := echTarget.(ECHCapableConfig)
+	if !isECH {
+		return nil, err
+	}
+	echConfig.SetECHConfigList(echErr.RetryConfigList)
+	return d.dialContext(ctx, destination, retryConfig)
 }
 
 // detectRecorder is a TLS client that records for the block detector what a handshake met. It is
@@ -192,13 +207,15 @@ type detectRecorder interface {
 	recordDetectOutcome(ctx context.Context, destination M.Socksaddr, handshakeErr error)
 }
 
-func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr, echRetry bool) (Conn, error) {
+func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr, baseConfig Config) (Conn, error) {
 	// Inside the connection of another outbound the socket is not the server's: there is
 	// no ClientHello of this client to watch on it, and a forged one would be sent to the
 	// server of the tunnel, into its connection (podkop-engine).
 	tunnel := throughTunnel(d.dialer)
 	var fallback fingerprintDial
-	if fallbackConfig, hasFallback := d.config.(fingerprintFallbackConfig); hasFallback && !tunnel {
+	// the configuration of this dial: DialTLSContext retries an ECH rejection with a clone that
+	// carries the server's ECH configuration, and the candidates are made of it
+	if fallbackConfig, hasFallback := baseConfig.(fingerprintFallbackConfig); hasFallback && !tunnel {
 		fallback = fallbackConfig.fingerprintDial()
 	}
 	if tunnel {
@@ -218,7 +235,7 @@ func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr
 		if err != nil {
 			return nil, err
 		}
-		config := d.config
+		config := baseConfig
 		var watch *helloWatch
 		if fallback != nil {
 			var watched bool
@@ -253,12 +270,11 @@ func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr
 			}
 			return nil, fallbackErr
 		}
+		// an ECH rejection is no matter of the fingerprint: DialTLSContext retries it with a
+		// clone of the configuration that carries the server's ECH configuration
 		var echErr *tls.ECHRejectionError
-		if echRetry && errors.As(err, &echErr) && len(echErr.RetryConfigList) > 0 {
-			if echConfig, isECH := d.config.(ECHCapableConfig); isECH {
-				echConfig.SetECHConfigList(echErr.RetryConfigList)
-				return d.dialContext(ctx, destination, false)
-			}
+		if errors.As(err, &echErr) && len(echErr.RetryConfigList) > 0 {
+			return nil, err
 		}
 		if fallback != nil && fallback.failed(ctx, destination, err) {
 			continue

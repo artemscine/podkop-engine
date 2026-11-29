@@ -139,6 +139,36 @@ func TestHelloWithMoreAfterTheRecord(t *testing.T) {
 	require.Equal(t, extra, under.writes[1])
 }
 
+// Two masks go as Xray chains them, the last next to the socket (Xray-core
+// transport/internet/finalmask/finalmask.go: NewFinalMask reverses the list). On the wire, with
+// Xray 26.9.9 and 26.10.31 (podkop-exp lab/runs/2026-11-25-selcheck): [tlshello, 1-1] sends the
+// hello in records, [1-1, tlshello] sends it as one record.
+func TestMasksInXrayOrder(t *testing.T) {
+	t.Parallel()
+	const (
+		hellos = `{"type":"fragment","packets":"tlshello","length":"11-24","delay":"0"}`
+		pieces = `{"type":"fragment","packets":"1-1","length":"100-200","max_split":"2"}`
+	)
+	for range 20 {
+		conn, under := masked(t, `{"tcp":[`+hellos+`,`+pieces+`]}`)
+		message := hello(1521)
+		n, err := conn.Write(message)
+		require.NoError(t, err)
+		require.Equal(t, len(message), n)
+		require.Len(t, under.writes, 2, "the records in two TCP pieces")
+		require.True(t, len(under.writes[0]) >= 100 && len(under.writes[0]) <= 199, "a first piece of %d bytes", len(under.writes[0]))
+		payload, sizes := records(t, bytes.Join(under.writes, nil))
+		require.Equal(t, message[5:], payload)
+		require.Greater(t, len(sizes), 1521/24, "the hello in records of 11 to 23 bytes")
+
+		conn, under = masked(t, `{"tcp":[`+pieces+`,`+hellos+`]}`)
+		_, err = conn.Write(message)
+		require.NoError(t, err)
+		require.Len(t, under.writes, 2)
+		require.Equal(t, message, bytes.Join(under.writes, nil), "the pieces are no whole record: the hello is not cut into records")
+	}
+}
+
 func TestPacketsRange(t *testing.T) {
 	t.Parallel()
 	conn, under := masked(t, `{"tcp":[{"type":"fragment","packets":"2-3","length":"3"}]}`)

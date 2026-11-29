@@ -35,10 +35,17 @@ func TestRemoteRuleSetMatchWhileLoading(t *testing.T) {
 				metadata := adapter.InboundContext{Domain: "www.example.com", Destination: M.ParseSocksaddr("1.2.3.4:443")}
 				s.Match(&metadata)
 				_ = s.String()
+				_ = s.Metadata()
+				_ = s.ExtractIPSet()
+				_ = s.loadContent().mergeableRule()
 			}
 		}()
 	}
-	for range 50 {
+	for i := range 50 {
+		if i%10 == 0 {
+			// a set that started empty reports its content as unknown until a list comes
+			s.startEmpty()
+		}
 		require.NoError(t, s.loadBytes(content))
 	}
 	s.Cleanup()

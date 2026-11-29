@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
@@ -60,6 +62,43 @@ func proxyRequest(conn net.Conn, reader *bufio.Reader, method, target string) (*
 		response.Body.Close()
 	}
 	return response, nil
+}
+
+func TestHTTPAuthenticationErrorIsMaskedOnClose(t *testing.T) {
+	instance, _ := startProxy(t)
+	inbound, found := instance.Inbound().Get("in")
+	require.True(t, found)
+	injector := inbound.(adapter.TCPInjectableInbound)
+	server, client := net.Pipe()
+	t.Cleanup(func() {
+		server.Close()
+		client.Close()
+	})
+	require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+	closed := make(chan []error, 1)
+	go func() {
+		var closeErrors []error
+		injector.NewConnection(context.Background(), server, adapter.InboundContext{}, func(err error) {
+			closeErrors = append(closeErrors, err)
+		})
+		closed <- closeErrors
+	}()
+	token := base64.StdEncoding.EncodeToString([]byte("user:wrong-password"))
+	_, err := fmt.Fprintf(client, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", token)
+	require.NoError(t, err)
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusProxyAuthRequired, response.StatusCode)
+	_, err = io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+	select {
+	case closeErrors := <-closed:
+		require.Len(t, closeErrors, 1)
+		require.EqualError(t, closeErrors[0], "http: authentication failed, username=MASKED")
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection handler did not close the rejected connection")
+	}
 }
 
 // A connection of an HTTP proxy kept alive between two requests ends with the box: its next request

@@ -37,7 +37,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/common/ntp"
 	aTLS "github.com/sagernet/sing/common/tls"
 	"github.com/sagernet/sing/service"
 
@@ -74,6 +73,14 @@ const (
 	// what to configure in place of such a fingerprint
 	realityHybridKeyShareAdvice = ", use chrome, firefox, safari, random or randomized"
 )
+
+// realityFallbackRequestWait bounds the request a client that failed the verification sends
+// to the target, as a browser would, before the error returns: the fingerprint fallback tries
+// its next candidate only after it. The common targets of REALITY answer their whole first page
+// within 1.34 s of the handshake from a datacenter, and www.microsoft.com did not answer at all
+// (lab/runs/2026-11-28-reality-fallback); without a bound such a target holds every candidate
+// for the whole handshake timeout.
+const realityFallbackRequestWait = 2 * time.Second
 
 // realityStrangerError is the failure of a handshake with a fingerprint without the
 // X25519MLKEM768 key share that the server answered as it answers a stranger, with the
@@ -134,7 +141,7 @@ func newRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 		return nil, err
 	}
 
-	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName)
+	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -278,10 +285,18 @@ func (e *RealityClientConfig) Client(conn net.Conn) (Conn, error) {
 }
 
 func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (aTLS.Conn, error) {
-	verifier := &realityVerifier{
-		serverName: e.uClient.ServerName(),
-	}
 	uConfig := e.uClient.config.Clone()
+	var nowTime time.Time
+	if uConfig.Time != nil {
+		nowTime = uConfig.Time()
+	} else {
+		nowTime = time.Now()
+	}
+	verifier := &realityVerifier{
+		serverName:  e.uClient.ServerName(),
+		rootCAs:     uConfig.RootCAs,
+		currentTime: nowTime,
+	}
 	uConfig.InsecureSkipVerify = true
 	uConfig.SessionTicketsDisabled = true
 	uConfig.VerifyPeerCertificate = verifier.VerifyPeerCertificate
@@ -311,7 +326,7 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 		return nil, err
 	}
 	if e.uClient.noMLKEM {
-		// a candidate of the fingerprint fallback: the ClientHello as stock sing-box sends it
+		// a candidate of the fingerprint fallback: the ClientHello as stock sing-box sent it up to 1.14.4
 		dropMLKEM(uConn)
 		err = uConn.BuildHandshakeState()
 		if err != nil {
@@ -328,20 +343,12 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	hello.SessionId = make([]byte, 32)
 	copy(hello.Raw[39:], hello.SessionId)
 
-	var nowTime time.Time
-	if uConfig.Time != nil {
-		nowTime = uConfig.Time()
-	} else {
-		nowTime = time.Now()
-	}
-	binary.BigEndian.PutUint64(hello.SessionId, uint64(nowTime.Unix()))
-
 	// Client version checked against the server's minClientVer
 	// (Xray-core v26.7.x defaults to 26.3.27 and refuses older clients).
 	hello.SessionId[0] = 26
 	hello.SessionId[1] = 3
 	hello.SessionId[2] = 27
-	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
+	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(nowTime.Unix()))
 	copy(hello.SessionId[8:], e.shortID[:])
 	if debug.Enabled {
 		fmt.Printf("REALITY hello.sessionId[:16]: %v\n", hello.SessionId[:16])
@@ -399,7 +406,11 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	}
 
 	if !verifier.verified {
-		go realityClientFallback(e.ctx, uConn, e.uClient.ServerName(), e.uClient.id)
+		// the request a browser would make goes out before the error returns (the caller closes
+		// the connection then), within realityFallbackRequestWait (podkop-engine)
+		fallbackCtx, cancel := context.WithTimeout(ctx, realityFallbackRequestWait)
+		realityClientFallback(fallbackCtx, uConn, e.uClient.ServerName(), e.uClient.id)
+		cancel()
 		return nil, e.verificationFailed(nil)
 	}
 
@@ -414,10 +425,6 @@ func realityClientFallback(ctx context.Context, uConn net.Conn, serverName strin
 			DialTLSContext: func(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
 				return uConn, nil
 			},
-			TLSClientConfig: &tls.Config{
-				Time:    ntp.TimeFuncFromContext(ctx),
-				RootCAs: adapter.RootPoolFromContext(ctx),
-			},
 		},
 	}
 	serverAddress := M.ParseSocksaddrHostPort(serverName, 0)
@@ -425,7 +432,7 @@ func realityClientFallback(ctx context.Context, uConn net.Conn, serverName strin
 	if serverAddress.IsIPv6() {
 		host = "[" + host + "]"
 	}
-	request, err := http.NewRequest("GET", "https://"+host, nil)
+	request, err := http.NewRequestWithContext(ctx, "GET", "https://"+host, nil)
 	if err != nil {
 		return
 	}
@@ -454,9 +461,11 @@ func (e *RealityClientConfig) Clone() Config {
 
 type realityVerifier struct {
 	*utls.UConn
-	serverName string
-	authKey    []byte
-	verified   bool
+	serverName  string
+	rootCAs     *x509.CertPool
+	currentTime time.Time
+	authKey     []byte
+	verified    bool
 	// the certificate is not the server's and did not pass the system verification
 	rejected bool
 }
@@ -473,6 +482,8 @@ func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, verifiedChain
 		}
 	}
 	opts := x509.VerifyOptions{
+		Roots:         c.rootCAs,
+		CurrentTime:   c.currentTime,
 		DNSName:       c.serverName,
 		Intermediates: x509.NewCertPool(),
 	}

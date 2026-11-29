@@ -58,9 +58,11 @@ func firstDifference(a []byte, b []byte) int {
 	return first
 }
 
-// Once the handshake state is released, a connection made from the specification no longer
-// holds the extension objects, which one made by ID does: for chrome that is the
-// X25519MLKEM768 key share alone, 1216 bytes.
+// Once the handshake state is released, a connection made from the specification holds less
+// than one made by ID. For chrome, 2000 connections on nexus: with utls v1.9.0-alpha.1 (sing-box
+// 1.14.5 and later) 1172 to 1191 bytes less a connection over 10 runs of both tag sets (4126 to
+// 4139 by ID, 2951 to 2953 by specification); with v1.8.7 (r29) 2847 to 2855 less, the
+// X25519MLKEM768 key share (1216 bytes) among them. The floor is 1 KiB.
 func TestNewUClientSpecReleased(t *testing.T) {
 	const connections = 2000
 	held := func(name string, create func(config *utls.Config) *utls.UConn) int {
@@ -94,7 +96,7 @@ func TestNewUClientSpecReleased(t *testing.T) {
 		t.Logf("%s: %d bytes held per connection by ID, %d by specification, %d less", name, byID, bySpec, byID-bySpec)
 		require.Less(t, bySpec, byID, name)
 		if name == "chrome" {
-			require.GreaterOrEqual(t, byID-bySpec, 1216, name)
+			require.GreaterOrEqual(t, byID-bySpec, 1024, name)
 		}
 	}
 }

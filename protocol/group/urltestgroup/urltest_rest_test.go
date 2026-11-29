@@ -158,7 +158,7 @@ func TestBalanceRests(t *testing.T) {
 		require.Equal(t, "a", s.urlTest.Now())
 	}
 	require.Equal(t, map[string]int{"a": 1}, s.tested(), "the choice, before it was chosen")
-	require.Equal(t, []string{"a"}, s.urlTest.References())
+	require.Equal(t, []string{"a"}, outboundReferences(t, s.urlTest))
 	// a test of the group above dials the choice
 	conn, err := s.urlTest.DialContext(urltest.ContextWithTest(context.Background()), N.NetworkTCP, s.target)
 	require.NoError(t, err)
@@ -185,7 +185,7 @@ func TestBalanceFirstConnection(t *testing.T) {
 	s.checked(t)
 	require.Equal(t, map[string]int{"a": 1, "b": 1, "c": 1}, s.tested())
 	require.Equal(t, []string{"a", "b", "c"}, s.balance())
-	require.ElementsMatch(t, []string{"a", "b", "c"}, s.urlTest.References())
+	require.ElementsMatch(t, []string{"a", "b", "c"}, outboundReferences(t, s.urlTest))
 	// and once: a selection tests no member again
 	s.group.performUpdateCheck()
 	require.Equal(t, map[string]int{"a": 1, "b": 1, "c": 1}, s.tested())
@@ -245,7 +245,7 @@ func TestBalanceInUseNowAndThen(t *testing.T) {
 	for range 3 {
 		s.group.idleForTest()
 		require.Nil(t, s.urlTest.Balance())
-		require.Equal(t, []string{"a"}, s.urlTest.References())
+		require.Equal(t, []string{"a"}, outboundReferences(t, s.urlTest))
 		s.group.performUpdateCheck()
 		require.Nil(t, s.urlTest.Balance())
 		require.Empty(t, s.group.balance.Load().tcp)

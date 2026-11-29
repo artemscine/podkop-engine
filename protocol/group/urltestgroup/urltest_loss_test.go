@@ -606,7 +606,7 @@ func TestBalanceDevicesBounded(t *testing.T) {
 func TestBalanceReferences(t *testing.T) {
 	a, b, c := newTestMember(C.TypeSOCKS, "a", dialWorking), newTestMember(C.TypeSOCKS, "b", dialWorking), newTestMember(C.TypeSOCKS, "c", dialWorking)
 	urlTest, _ := newModeGroup(t, modeBalance, members(a, b, c), map[string]uint16{"a": 100, "b": 110, "c": 120}, nil)
-	require.ElementsMatch(t, []string{"a", "b", "c"}, urlTest.References())
+	require.ElementsMatch(t, []string{"a", "b", "c"}, outboundReferences(t, urlTest))
 }
 
 // A member that comes into the balance passes the download test first: one whose download

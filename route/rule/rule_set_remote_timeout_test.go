@@ -14,13 +14,16 @@ import (
 )
 
 func newTestRuleSet(url string) *RemoteRuleSet {
-	return &RemoteRuleSet{
+	set := &RemoteRuleSet{
 		ctx:        context.Background(),
 		logger:     log.NewNOPFactory().NewLogger("test"),
 		tag:        "test",
 		url:        url,
 		httpClient: &http.Client{},
 	}
+	// as NewRemoteRuleSet: an empty content until a list loads
+	set.content.Store(&ruleSetContent{})
+	return set
 }
 
 // A download that sends its headers and then goes silent must not hold the caller: the stall
