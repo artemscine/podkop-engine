@@ -126,3 +126,65 @@ func TestConnectionCopyDetectFlows(t *testing.T) {
 		require.GreaterOrEqual(t, sample.Cuts[0].ClosedAt.Sub(sample.Cuts[0].PendingSince), 3*time.Second)
 	})
 }
+
+// A download that stops on the way and that its client gives up: the client ends the stream, the
+// end of the server never comes, and the connection stays open until that side times out, minutes
+// later. It is told as ended in the band a moment after the client's end (the marker of the copy
+// of the upload), where nothing was known of it until its close.
+func TestConnectionCopyGivenUp(t *testing.T) {
+	const size = 16 << 10
+	manager := trafficcontrol.NewManager()
+	told := make(chan string, 2)
+	manager.OnBandEnd(func(outbound string) { told <- outbound })
+	connections := NewConnectionManager(context.Background(), logger.NOP())
+	member := &typedOutbound{outbound.NewAdapter(C.TypeVLESS, "s", nil, nil)}
+	client, lan := net.Pipe()
+	go io.Copy(io.Discard, lan)
+	tracked := manager.RoutedConnection(context.Background(), client, adapter.InboundContext{OutboundChain: []adapter.Outbound{member}}, nil, member)
+	// the remote side is a TCP connection: the end of the client is passed on as a half close,
+	// as it is to a server
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	remote, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	server, err := listener.Accept()
+	require.NoError(t, err)
+	defer server.Close()
+	var done atomic.Bool
+	finished := make(chan struct{}, 2)
+	go func() {
+		connections.connectionCopy(context.Background(), remote, tracked, true, &done, nil)
+		finished <- struct{}{}
+	}()
+	go func() {
+		connections.connectionCopy(context.Background(), tracked, remote, false, &done, nil)
+		finished <- struct{}{}
+	}()
+	_, err = server.Write(make([]byte, size))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		open := manager.Connections()
+		return len(open) == 1 && open[0].Download.Load() == size
+	}, 3*time.Second, 5*time.Millisecond)
+	// the client gives up; the server neither sends nor ends
+	require.NoError(t, lan.Close())
+	select {
+	case outbound := <-told:
+		require.Equal(t, "s", outbound)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the connection its client gave up was not told")
+	}
+	require.Equal(t, 1, manager.ConnectionsLen(), "the connection is still open")
+	sample, known := manager.DetectFlowsOf("s")
+	require.True(t, known)
+	require.Len(t, sample.BandEnds, 1)
+	require.Equal(t, int64(size), sample.BandEnds[0].Download)
+	// the server's side ends at last: the connection is not counted again
+	require.NoError(t, server.Close())
+	<-finished
+	<-finished
+	require.NoError(t, tracked.Close())
+	sample, _ = manager.DetectFlowsOf("s")
+	require.Len(t, sample.BandEnds, 1)
+}

@@ -40,7 +40,7 @@ func newTestFallbackGroup(t *testing.T, link, downloadLink string, outbounds, fa
 	}
 	// the results are those of a round (roundDone)
 	group.roundDone.Store(true)
-	group.performUpdateCheck()
+	settle(t, group)
 	return &URLTest{group: group, logger: log.NewNOPFactory().NewLogger("urltest")}, group
 }
 
@@ -77,7 +77,7 @@ func TestURLTestFallbackUnusedWhileOutboundsAnswer(t *testing.T) {
 	require.Equal(t, "b", udp)
 
 	setResult(group, "b", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, udp = selectedTags(group)
 	require.Equal(t, "a", tcp)
 	require.Equal(t, "a", udp)
@@ -96,13 +96,13 @@ func TestURLTestFallbackOrder(t *testing.T) {
 	require.Equal(t, "f1", udp)
 
 	setResult(group, "f1", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, udp = selectedTags(group)
 	require.Equal(t, "f2", tcp)
 	require.Equal(t, "f2", udp)
 
 	setResult(group, "f1", 500)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, udp = selectedTags(group)
 	require.Equal(t, "f1", tcp)
 	require.Equal(t, "f1", udp)
@@ -119,7 +119,7 @@ func TestURLTestFallbackReturnsToOutbound(t *testing.T) {
 		require.Equal(t, "f", group.selectedOutboundTCP.Load().Tag())
 
 		setResult(group, "a", delay)
-		group.performUpdateCheck()
+		settle(t, group)
 		tcp, udp := selectedTags(group)
 		require.Equal(t, "a", tcp, "delay %d", delay)
 		require.Equal(t, "a", udp, "delay %d", delay)
@@ -143,13 +143,13 @@ func TestURLTestFallbackDownloadCheck(t *testing.T) {
 	require.Equal(t, int32(1), frozen.gets.Load())
 	require.Equal(t, int32(1), full.gets.Load())
 
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, int32(1), frozen.gets.Load(), "tested again without a new test result")
 	require.Equal(t, int32(1), full.gets.Load(), "the fallback in use was tested again")
 	require.Equal(t, "f2", group.selectedOutboundTCP.Load().Tag())
 
 	setResult(group, "a", 300)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, int32(2), full.gets.Load())
 	tcp, udp = selectedTags(group)
 	require.Equal(t, "a", tcp)
@@ -170,14 +170,14 @@ func TestURLTestFallbackReplacesFrozenOutbound(t *testing.T) {
 	require.Equal(t, int32(1), frozen.gets.Load())
 
 	setResult(group, "f", 100)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, "f", group.selectedOutboundTCP.Load().Tag())
 	require.Equal(t, int32(1), frozen.gets.Load())
 	require.Equal(t, int32(1), full.gets.Load())
 
 	frozen.mode.Store("full")
 	setResult(group, "a", 10)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, int32(2), frozen.gets.Load())
 	require.Equal(t, "a", group.selectedOutboundTCP.Load().Tag())
 }
@@ -192,7 +192,7 @@ func TestURLTestFallbackAllDown(t *testing.T) {
 	require.Equal(t, "f", group.selectedOutboundTCP.Load().Tag())
 
 	setResult(group, "f", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, "f", group.selectedOutboundTCP.Load().Tag())
 
 	urlTest, group := newTestFallbackGroup(t, link, "", members(a), members(f), nil)
@@ -305,7 +305,7 @@ func TestURLTestFallbackNestedGroup(t *testing.T) {
 	selector := &testGroup{testMember: newTestMember(C.TypeSelector, "selector", inner.dial), member: inner}
 	_, group := newTestFallbackGroup(t, link, "", members(a), []adapter.Outbound{selector}, map[string]uint16{"inner": 10})
 	group.outbound.(*testOutboundManager).members["inner"] = inner
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, "selector", group.selectedOutboundTCP.Load().Tag())
 
 	setResult(group, "inner", 0)

@@ -230,24 +230,33 @@ func TestNeighbourLinksDownCostTheFirstRoundOnly(t *testing.T) {
 		link, _ := testURL(t, 0)
 		links = append(links, link)
 	}
-	member := newTestMember(C.TypeVLESS, "a", dialWorking)
+	// a member whose dial reaches the destination (a SOCKS server): a URL that refuses shows
+	// in the dial, and is no failure of the member's own server
+	member := newTestMember(C.TypeSOCKS, "a", dialWorking)
 	history := urltest.NewHistoryStorage()
 	var unavailable []int
 	for round := range 10 {
 		plan := roundPlan(links, time.Minute, time.Unix(0, 0).Add(time.Duration(round)*time.Minute))
-		result := urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1, nil)
+		result := urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1)
 		if _, ok := result["a"]; !ok {
 			unavailable = append(unavailable, round)
 		}
 	}
 	require.Equal(t, []int{0}, unavailable)
-	// a server that is down fails every URL: unavailable in every round, two tests a round
-	dead := newTestMember(C.TypeVLESS, "dead", dialRefused)
-	for round := range 5 {
-		plan := roundPlan(links, time.Minute, time.Unix(0, 0).Add(time.Duration(round)*time.Minute))
-		result := urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{dead}, plan, time.Minute, true, true, 1, nil)
-		require.NotContains(t, result, "dead")
-		require.Equal(t, int32(2*(round+1)), dead.dials.Load(), "two tests a round")
+	// a server that is down fails every URL: unavailable in every round. One whose dial may
+	// have failed for the destination is tested with a second URL, two tests a round; one
+	// whose dial reaches only its own server was not reached, and is tested once
+	for _, testCase := range []struct {
+		outboundType string
+		tests        int32
+	}{{C.TypeSOCKS, 2}, {C.TypeVLESS, 1}} {
+		dead := newTestMember(testCase.outboundType, "dead", dialRefused)
+		for round := range 5 {
+			plan := roundPlan(links, time.Minute, time.Unix(0, 0).Add(time.Duration(round)*time.Minute))
+			result := urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{dead}, plan, time.Minute, true, true, 1)
+			require.NotContains(t, result, "dead")
+			require.Equal(t, testCase.tests*int32(round+1), dead.dials.Load(), testCase.outboundType)
+		}
 	}
 }
 
@@ -262,12 +271,14 @@ func TestMostLinksDownIsJudgedAsBefore(t *testing.T) {
 		link, _ := testURL(t, 0)
 		links = append(links, link)
 	}
-	member := newTestMember(C.TypeVLESS, "a", dialWorking)
+	// a member whose dial reaches the destination (a SOCKS server): a URL that refuses shows
+	// in the dial, and is no failure of the member's own server
+	member := newTestMember(C.TypeSOCKS, "a", dialWorking)
 	history := urltest.NewHistoryStorage()
 	var unavailable []int
 	for round := range 10 {
 		plan := roundPlan(links, time.Minute, time.Unix(0, 0).Add(time.Duration(round)*time.Minute))
-		result := urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1, nil)
+		result := urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1)
 		if _, ok := result["a"]; !ok {
 			unavailable = append(unavailable, round)
 		}
@@ -286,19 +297,19 @@ func indexOf(links []string, link string) int {
 
 func TestURLTestSampleMedian(t *testing.T) {
 	history := urltest.NewHistoryStorage()
-	require.Equal(t, uint16(50), history.StoreURLTestSample("a", 10, 5, 50))
-	require.Equal(t, uint16(55), history.StoreURLTestSample("a", 11, 5, 60))
-	require.Equal(t, uint16(55), history.StoreURLTestSample("a", 12, 5, 55))
+	require.Equal(t, uint16(50), history.StoreURLTestSample("a", 10, 5, 50, time.Now()))
+	require.Equal(t, uint16(55), history.StoreURLTestSample("a", 11, 5, 60, time.Now()))
+	require.Equal(t, uint16(55), history.StoreURLTestSample("a", 12, 5, 55, time.Now()))
 	// round 13 did not answer: no sample; one stray test moves the median a little only
-	require.Equal(t, uint16(58), history.StoreURLTestSample("a", 14, 5, 2000))
+	require.Equal(t, uint16(58), history.StoreURLTestSample("a", 14, 5, 2000, time.Now()))
 	// a later test of the same round replaces its sample
-	require.Equal(t, uint16(54), history.StoreURLTestSample("a", 14, 5, 52))
+	require.Equal(t, uint16(54), history.StoreURLTestSample("a", 14, 5, 52, time.Now()))
 	// round 10 is out of the last five rounds
-	require.Equal(t, uint16(58), history.StoreURLTestSample("a", 15, 5, 70))
+	require.Equal(t, uint16(58), history.StoreURLTestSample("a", 15, 5, 70, time.Now()))
 	require.Len(t, history.LoadURLTestSamples("a"), 4)
 	history.StoreURLTestFailure("a", time.Now())
 	require.Empty(t, history.LoadURLTestSamples("a"))
-	require.Equal(t, uint16(80), history.StoreURLTestSample("a", 16, 5, 80))
+	require.Equal(t, uint16(80), history.StoreURLTestSample("a", 16, 5, 80, time.Now()))
 }
 
 // A member that does not answer the URL of the round is tested with the next one: available
@@ -306,10 +317,11 @@ func TestURLTestSampleMedian(t *testing.T) {
 func TestRoundRetriesTheNextLink(t *testing.T) {
 	good, goodRequests := testURL(t, 0)
 	bad := "http://127.0.0.1:1/generate_204"
-	member := newTestMember(C.TypeVLESS, "a", dialWorking)
+	// a member whose dial reaches the destination: the refusal of a URL is not its server's
+	member := newTestMember(C.TypeSOCKS, "a", dialWorking)
 	history := urltest.NewHistoryStorage()
 	plan := probePlan{links: []string{bad, good}, round: 7, keep: 2}
-	result := urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1, nil)
+	result := urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1)
 	require.Contains(t, result, "a")
 	require.Equal(t, int32(1), goodRequests.Load())
 	require.NotNil(t, history.LoadURLTestHistory("a"))
@@ -318,7 +330,7 @@ func TestRoundRetriesTheNextLink(t *testing.T) {
 	require.False(t, failed)
 
 	plan = probePlan{links: []string{bad, bad + "?again"}, round: 8, keep: 2}
-	result = urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1, nil)
+	result = urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1)
 	require.NotContains(t, result, "a")
 	require.Nil(t, history.LoadURLTestHistory("a"))
 	_, failed = history.LoadURLTestFailure("a")
@@ -333,7 +345,7 @@ func TestURLTestGroupMedianOfRounds(t *testing.T) {
 	history := urltest.NewHistoryStorage()
 	for round, link := range []string{slow, fast, fast} {
 		plan := probePlan{links: []string{link}, round: int64(round), keep: 3}
-		urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1, nil)
+		urlTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, plan, time.Minute, true, true, 1)
 	}
 	delay := history.LoadURLTestHistory("a").Delay
 	require.Less(t, delay, uint16(100), "the slow URL of one round is not the delay")
@@ -354,7 +366,7 @@ func TestClientTestKeepsTheMedian(t *testing.T) {
 	link, _ := testURL(t, 0)
 	member := newTestMember(C.TypeVLESS, "a", dialWorking)
 	history := urltest.NewHistoryStorage()
-	history.StoreURLTestSample("a", 5, 3, 40)
+	history.StoreURLTestSample("a", 5, 3, 40, time.Now())
 	history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: time.Now(), Delay: 40})
 	slow, _ := testURL(t, 150*time.Millisecond)
 	result := URLTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, slow, time.Minute, true, true)
@@ -365,7 +377,7 @@ func TestClientTestKeepsTheMedian(t *testing.T) {
 	require.False(t, failed)
 
 	single := urltest.NewHistoryStorage()
-	single.StoreURLTestSample("a", 5, 1, 40)
+	single.StoreURLTestSample("a", 5, 1, 40, time.Now())
 	URLTestOutbounds(context.Background(), nil, single, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, slow, time.Minute, true, true)
 	require.GreaterOrEqual(t, single.LoadURLTestHistory("a").Delay, uint16(150))
 	_ = link

@@ -42,7 +42,7 @@ func TestURLTestOfFallbacksOnly(t *testing.T) {
 	require.Equal(t, "f2", tcp)
 	require.Equal(t, "f2", udp)
 	setResult(group, "f2", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, _ = selectedTags(group)
 	require.Equal(t, "f2", tcp, "none answers: the one in use stays")
 }
@@ -57,7 +57,7 @@ func TestBlockFallbackAnswers(t *testing.T) {
 	tcp, _ := selectedTags(group)
 	require.Equal(t, "a", tcp)
 	setResult(group, "a", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, udp := selectedTags(group)
 	require.Equal(t, "block", tcp)
 	require.Equal(t, "block", udp)
@@ -65,7 +65,7 @@ func TestBlockFallbackAnswers(t *testing.T) {
 	tcp, _ = selectedTags(group)
 	require.Equal(t, "block", tcp, "a refusal of block is no failure")
 	setResult(group, "a", 120)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, _ = selectedTags(group)
 	require.Equal(t, "a", tcp)
 }
@@ -161,7 +161,7 @@ func TestTakeOverWithResultsIsARound(t *testing.T) {
 	require.True(t, group.roundDone.Load())
 	require.Zero(t, a.dials.Load()+f.dials.Load(), "nothing to test")
 	setResult(group, "a", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, _ := selectedTags(group)
 	require.Equal(t, "f", tcp)
 }

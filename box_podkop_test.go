@@ -2,6 +2,8 @@ package box_test
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +28,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
+	mDNS "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
 
@@ -92,6 +95,12 @@ type hotTest struct {
 }
 
 func newHotTest(t *testing.T) *hotTest {
+	return newHotTestWith(t, "")
+}
+
+// newHotTestWith is newHotTest with more of the configuration: fields of its top level, each
+// followed by a comma.
+func newHotTestWith(t *testing.T, more string) *hotTest {
 	t.Cleanup(box.DrainEvery(time.Hour))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -121,6 +130,7 @@ func newHotTest(t *testing.T) *hotTest {
 	test := &hotTest{t: t, ctx: ctx, history: history, link: server.URL, target: listener.Addr().String()}
 	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(`{
 		"log": {"level": "error"},
+		`+more+`
 		"outbounds": [
 			{"type": "direct", "tag": "direct-out"},
 			{"type": "testserver", "tag": "s1"},
@@ -235,6 +245,113 @@ func TestUpdateOutbounds(t *testing.T) {
 	require.Equal(t, box.OutboundUpdate{Added: 0, Replaced: 2, Removed: 1, Kept: 6}, update)
 	_, loaded := h.box.Outbound().Outbound("s1")
 	require.False(t, loaded)
+}
+
+// dnsOverTCP is a DNS server over TCP that answers every query with no record, and counts the
+// connections it was given and those of them the client closed.
+type dnsOverTCP struct {
+	listener net.Listener
+	accepted atomic.Int32
+	closed   atomic.Int32
+}
+
+func newDNSOverTCP(t *testing.T) *dnsOverTCP {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+	server := &dnsOverTCP{listener: listener}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			server.accepted.Add(1)
+			go func() {
+				defer conn.Close()
+				defer server.closed.Add(1)
+				for {
+					var size [2]byte
+					if _, err := io.ReadFull(conn, size[:]); err != nil {
+						return
+					}
+					packed := make([]byte, binary.BigEndian.Uint16(size[:]))
+					if _, err := io.ReadFull(conn, packed); err != nil {
+						return
+					}
+					var query, reply mDNS.Msg
+					if query.Unpack(packed) != nil {
+						return
+					}
+					reply.SetReply(&query)
+					packed, _ = reply.Pack()
+					if _, err := conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(packed))), packed...)); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return server
+}
+
+func (d *dnsOverTCP) port() string {
+	_, port, _ := net.SplitHostPort(d.listener.Addr().String())
+	return port
+}
+
+// A DNS server that goes through an outbound keeps a connection for its queries. When the
+// outbound is replaced, the connection it dialed through the one of before is closed with the
+// update, and its next query dials through the outbound that has the tag now; a DNS server
+// without a detour, and one through an outbound that stays, keep the connection they have.
+func TestUpdateOutboundsResetsTheDNSServersThroughThem(t *testing.T) {
+	through, stays, plain := newDNSOverTCP(t), newDNSOverTCP(t), newDNSOverTCP(t)
+	h := newHotTestWith(t, `"dns": {
+		"servers": [
+			{"type": "tcp", "tag": "through", "server": "127.0.0.1", "server_port": `+through.port()+`, "detour": "sel"},
+			{"type": "tcp", "tag": "stays", "server": "127.0.0.1", "server_port": `+stays.port()+`, "detour": "s1"},
+			{"type": "tcp", "tag": "plain", "server": "127.0.0.1", "server_port": `+plain.port()+`}
+		],
+		"rules": [
+			{"domain": "through.test", "action": "route", "server": "through"},
+			{"domain": "stays.test", "action": "route", "server": "stays"}
+		],
+		"final": "plain"
+	},`)
+	ask := func(server string) error {
+		query := new(mDNS.Msg)
+		query.SetQuestion("name.test.", mDNS.TypeTXT)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := h.box.ExchangeDNS(ctx, server, query)
+		return err
+	}
+	servers := map[string]*dnsOverTCP{"through": through, "stays": stays, "plain": plain}
+	// a server over TCP is first asked on a connection of each query, until a probe has found
+	// that it answers several on one: from then on its queries share a connection that stays
+	for tag, server := range servers {
+		require.Eventually(t, func() bool {
+			before := server.accepted.Load()
+			return ask(tag) == nil && server.accepted.Load() == before && before-server.closed.Load() == 1
+		}, 10*time.Second, 20*time.Millisecond, "%s: one connection for its queries", tag)
+	}
+	type counts struct{ accepted, closed int32 }
+	before := make(map[string]counts)
+	for tag, server := range servers {
+		before[tag] = counts{server.accepted.Load(), server.closed.Load()}
+	}
+
+	// s2, the group and the selector are replaced; s1 stays
+	h.replaceS2()
+	require.Eventually(t, func() bool { return through.closed.Load() == through.accepted.Load() }, 5*time.Second, 10*time.Millisecond,
+		"the connection through the selector of before is closed with the update")
+	for tag := range servers {
+		require.NoError(t, ask(tag), tag)
+	}
+	require.Greater(t, through.accepted.Load(), before["through"].accepted, "a new connection through the selector of now")
+	for _, tag := range []string{"stays", "plain"} {
+		require.Equal(t, before[tag], counts{servers[tag].accepted.Load(), servers[tag].closed.Load()}, "%s: the connection of before", tag)
+	}
 }
 
 // What the groups found through an outbound that is replaced is not kept for the one that takes

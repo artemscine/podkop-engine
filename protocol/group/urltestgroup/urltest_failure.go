@@ -3,7 +3,7 @@ package urltestgroup
 import (
 	"context"
 	"errors"
-	basegroup "github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing-box/protocol/group"
 	"io"
 	"net"
 	"os"
@@ -95,7 +95,7 @@ func (g *URLTestGroup) memberFailed(ctx context.Context, member adapter.Outbound
 	if ctx.Err() != nil || !timeout && (errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) || errors.Is(err, context.Canceled)) {
 		return
 	}
-	tag := basegroup.RealTag(member, network)
+	tag := group.RealTag(member, network)
 	if localNetworkError(err) {
 		g.afterLocalFailure(tag, func() {
 			g.judgeFailure(tag, member, network, err, start)
@@ -116,14 +116,13 @@ func (g *URLTestGroup) judgeFailure(tag string, member adapter.Outbound, network
 		g.logger.Debug("outbound ", tag, " failed while another connection through it succeeded: ", err)
 		return
 	}
-	if g.history.LoadURLTestHistory(tag) != nil {
+	if g.alive(tag) {
 		if network != N.NetworkTCP || !serverOnlyDial(member) {
 			g.confirmFailure(tag, member)
 			return
 		}
 		g.logger.Info("outbound ", tag, " unavailable: ", err)
-		g.deleteHistory(tag)
-		g.recoveryFailed(tag)
+		g.memberDown(tag, time.Now())
 	}
 	g.requestUpdateCheck()
 }
@@ -146,12 +145,13 @@ func localNetworkError(err error) bool {
 // if the network is reported gone by then, or if the member was tested or carried a
 // connection since: the failure is of the past. A member has one failure waiting at a time.
 func (g *URLTestGroup) afterLocalFailure(tag string, judge func()) {
-	if _, waiting := g.localFailures.LoadOrStore(tag, struct{}{}); waiting {
+	state := g.state(tag)
+	if state.localFailure.Swap(true) {
 		return
 	}
 	failed := time.Now()
 	time.AfterFunc(localFailureGrace, func() {
-		g.localFailures.Delete(tag)
+		state.localFailure.Store(false)
 		if g.ctx.Err() != nil || g.networkPaused() || g.networkChangedSince(failed) || g.succeededSince(tag, failed) {
 			return
 		}
@@ -262,18 +262,13 @@ func (g *URLTestGroup) networkChangedSince(t time.Time) bool {
 
 // memberSucceeded records a successful TCP dial through member.
 func (g *URLTestGroup) memberSucceeded(member adapter.Outbound) {
-	tag := basegroup.RealTag(member, N.NetworkTCP)
-	value, loaded := g.successes.Load(tag)
-	if !loaded {
-		value, _ = g.successes.LoadOrStore(tag, new(atomic.Int64))
-	}
-	value.(*atomic.Int64).Store(int64(time.Since(g.epoch)))
+	g.state(group.RealTag(member, N.NetworkTCP)).lastSuccess.Store(max(int64(time.Since(g.epoch)), 1))
 }
 
 // succeededSince reports whether a TCP dial through the member succeeded after start.
 func (g *URLTestGroup) succeededSince(tag string, start time.Time) bool {
-	value, loaded := g.successes.Load(tag)
-	return loaded && value.(*atomic.Int64).Load() > int64(start.Sub(g.epoch))
+	last := g.state(tag).lastSuccess.Load()
+	return last != 0 && last > int64(start.Sub(g.epoch))
 }
 
 // requestUpdateCheck selects again in the background; failures that come while a selection
@@ -310,7 +305,7 @@ type memberConfirm struct {
 // test per interval, as many as the periodic test, while an isolated one leaves the member
 // unwatched only for the length of a test.
 func (g *URLTestGroup) confirmFailure(tag string, member adapter.Outbound) bool {
-	return g.confirmWith(&g.confirms, tag, member)
+	return g.confirmWith(func(state *memberState) *memberConfirm { return &state.confirm }, tag, member)
 }
 
 // confirmUnanswered is confirmFailure for connections that got no answer (see
@@ -318,23 +313,18 @@ func (g *URLTestGroup) confirmFailure(tag string, member adapter.Outbound) bool 
 // destinations keeps the member passing these tests, and must not delay the tests of
 // failed dials.
 func (g *URLTestGroup) confirmUnanswered(tag string, member adapter.Outbound) bool {
-	return g.confirmWith(&g.unansweredConfirms, tag, member)
+	return g.confirmWith(func(state *memberState) *memberConfirm { return &state.unanswered }, tag, member)
 }
 
-func (g *URLTestGroup) confirmWith(confirms *map[string]*memberConfirm, tag string, member adapter.Outbound) bool {
+// confirmWith is confirmFailure and confirmUnanswered, each with the pauses of its own that
+// of names in the record of the member.
+func (g *URLTestGroup) confirmWith(of func(*memberState) *memberConfirm, tag string, member adapter.Outbound) bool {
 	if g.networkPaused() {
 		return false
 	}
 	now := time.Now()
+	state := of(g.state(tag))
 	g.confirmAccess.Lock()
-	if *confirms == nil {
-		*confirms = make(map[string]*memberConfirm)
-	}
-	state := (*confirms)[tag]
-	if state == nil {
-		state = &memberConfirm{}
-		(*confirms)[tag] = state
-	}
 	if now.Sub(state.lastFailure) > g.interval {
 		state.pause, state.notBefore = 0, time.Time{}
 	}
@@ -380,8 +370,7 @@ func (g *URLTestGroup) confirmWith(confirms *map[string]*memberConfirm, tag stri
 		}
 		unavailable := func() {
 			g.logger.Info("outbound ", tag, " unavailable: ", err)
-			g.deleteHistory(tag)
-			g.recoveryFailed(tag)
+			g.memberDown(tag, time.Now())
 			g.performUpdateCheck()
 		}
 		if localNetworkError(err) {

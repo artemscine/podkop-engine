@@ -134,3 +134,24 @@ func TestTakeOverSharedHistoryRequiresSameCheckAndMember(t *testing.T) {
 	replacement.group.checkUntested()
 	require.EqualValues(t, 2, otherRequests.Load())
 }
+
+func TestNestedDownloadChecksUseChildURLHistory(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	member := newTestMember(C.TypeVLESS, "nested", dialWorking)
+	child := newSwapGroup(t, history, "https://example.org/inner", member)
+	parent := newSwapGroup(t, history, "https://example.org/outer", child)
+	at := time.Now()
+	child.group.memberUp(member.Tag(), &adapter.URLTestHistory{Time: at, Delay: 20})
+	child.group.performUpdateCheck()
+	g := parent.group
+	g.downloadLink = "https://example.org/download"
+	require.Nil(t, g.history.LoadURLTestHistory(member.Tag()))
+	require.False(t, g.selectionPending(child))
+	g.storeDownload(member.Tag(), urltest.DownloadResult{At: at.Add(time.Second)})
+	require.True(t, g.mayTake(child, nil))
+	require.Zero(t, g.downloadsStarted.Load(), "a completed test must not start another")
+	g.setFrozen(member.Tag(), at.Add(time.Second), false)
+	require.True(t, g.frozenNow(member.Tag(), child))
+	child.group.memberUp(member.Tag(), &adapter.URLTestHistory{Time: at.Add(2 * time.Second), Delay: 20})
+	require.False(t, g.frozenNow(member.Tag(), child))
+}

@@ -39,6 +39,7 @@ func startWithCacheFile(t *testing.T, path string) (*TableStore, *scopedCacheFil
 	service.MustRegister[adapter.CacheFile](ctx, cacheFile)
 	store := NewTableStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/15"), netip.Prefix{})
 	store.manual = true
+	store.startOffset = fromTheFirst
 	require.NoError(t, store.Start())
 	require.NotNil(t, store.storage, "the cache file keeps the table")
 	return store, &scopedCacheFile{cacheFile, scope}

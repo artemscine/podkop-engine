@@ -188,10 +188,10 @@ func TestURLTestFrozenAsOfDownloadStart(t *testing.T) {
 	}()
 	_, err := urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
 	require.Error(t, err)
+	// the selection the test asks for when it has stopped finds the newer result and tests b
+	// once more, before c
 	waitSelected(t, group, "c")
-	require.Equal(t, int32(1), frozen.gets.Load())
-
-	group.performUpdateCheck()
+	waitSettled(t, group)
 	require.Equal(t, int32(2), frozen.gets.Load(), "the result that came during the download test did not count as newer")
 }
 

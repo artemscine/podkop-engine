@@ -327,6 +327,12 @@ func (s *Box) UpdateOutbounds(outbounds []option.Outbound, remove []string, limi
 		hot.draining = true
 		go s.drainOutbounds(drainEvery)
 	}
+	// A DNS server that dials through an outbound that was replaced or taken out holds the
+	// connections it dialed through the one of before (a DNS over HTTPS or TLS connection carries
+	// many queries, a UDP one too), and would go on asking through an outbound that is retired:
+	// one that tests and chooses no more, so nothing ever closes them. They are closed here, and
+	// the next query of the server dials through the outbound that has the tag now.
+	s.resetDNSServersThrough(changed)
 	// the reference manager looks at the outbounds again: which keep their idle connections
 	if history := service.PtrFromContext[urltest.HistoryStorage](ctx); history != nil {
 		history.NotifyUpdated()
@@ -336,6 +342,21 @@ func (s *Box) UpdateOutbounds(outbounds []option.Outbound, remove []string, limi
 	update.Removed = len(removed)
 	update.Kept = len(hot.kept)
 	return update, nil
+}
+
+// resetDNSServersThrough closes the connections of the DNS servers whose detour is one of the
+// outbounds. The servers without a detour, and those through an outbound that stays, keep theirs.
+func (s *Box) resetDNSServersThrough(outbounds map[string]bool) {
+	for _, transport := range s.dnsTransport.Transports() {
+		referrer, isReferrer := transport.(adapter.Referrer)
+		if !isReferrer {
+			continue
+		}
+		detours, _ := referrer.References()
+		if slices.ContainsFunc(detours, func(tag string) bool { return outbounds[tag] }) {
+			transport.Reset()
+		}
+	}
 }
 
 type hotEntry struct {

@@ -86,7 +86,7 @@ func (g *URLTestGroup) restBalance(b *balancer) bool {
 // downloadPassed tells whether a member has passed the download test within the loss_interval, and
 // is not frozen since.
 func (g *URLTestGroup) downloadPassed(tag string) bool {
-	if _, isFrozen := g.frozen.Load()[tag]; isFrozen {
+	if _, isFrozen := g.frozenAt(tag); isFrozen {
 		return false
 	}
 	result, known := g.history.LoadDownloadResult(tag)

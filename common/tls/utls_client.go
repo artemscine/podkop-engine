@@ -9,6 +9,7 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,13 +29,17 @@ import (
 )
 
 type UTLSClientConfig struct {
-	ctx                   context.Context
-	config                *utls.Config
-	serverName            string
-	disableSNI            bool
-	verifyServerName      bool
-	handshakeTimeout      time.Duration
-	id                    utls.ClientHelloID
+	ctx              context.Context
+	config           *utls.Config
+	serverName       string
+	disableSNI       bool
+	verifyServerName bool
+	handshakeTimeout time.Duration
+	id               utls.ClientHelloID
+	// a Chrome-family fingerprint as on a CPU without AES hardware: for a TLS connection of
+	// this client, and for a REALITY one made with it (chachaFirstOf)
+	chachaFirst           bool
+	chachaFirstReality    bool
 	fragment              bool
 	fragmentFallbackDelay time.Duration
 	recordFragment        bool
@@ -101,7 +106,7 @@ func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	uConn, err := newUClient(conn, c.config.Clone(), c.id)
+	uConn, err := newUClient(conn, c.config.Clone(), c.id, c.chachaFirst)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +126,8 @@ func (c *UTLSClientConfig) Clone() Config {
 		verifyServerName:      c.verifyServerName,
 		handshakeTimeout:      c.handshakeTimeout,
 		id:                    c.id,
+		chachaFirst:           c.chachaFirst,
+		chachaFirstReality:    c.chachaFirstReality,
 		fragment:              c.fragment,
 		fragmentFallbackDelay: c.fragmentFallbackDelay,
 		recordFragment:        c.recordFragment,
@@ -204,15 +211,26 @@ func (c *utlsALPNWrapper) HandshakeContext(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, extension := range c.Extensions {
-			if alpnExtension, isALPN := extension.(*utls.ALPNExtension); isALPN {
-				alpnExtension.AlpnProtocols = c.nextProtocols
-				err = c.BuildHandshakeState()
-				if err != nil {
-					return err
-				}
-				break
+		c.Extensions = common.Filter(c.Extensions, func(extension utls.TLSExtension) bool {
+			switch extension := extension.(type) {
+			case *utls.ALPNExtension:
+				extension.AlpnProtocols = c.nextProtocols
+			case *utls.ApplicationSettingsExtension:
+				extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+					return slices.Contains(c.nextProtocols, protocol)
+				})
+				return len(extension.SupportedProtocols) > 0
+			case *utls.ApplicationSettingsExtensionNew:
+				extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+					return slices.Contains(c.nextProtocols, protocol)
+				})
+				return len(extension.SupportedProtocols) > 0
 			}
+			return true
+		})
+		err = c.BuildHandshakeState()
+		if err != nil {
+			return err
 		}
 	}
 	if c.noMLKEM {
@@ -378,6 +396,10 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 	if err != nil {
 		return nil, err
 	}
+	chachaFirst, chachaFirstReality, err := chachaFirstOf(options.UTLS.CipherOrder)
+	if err != nil {
+		return nil, err
+	}
 	var config Config = &UTLSClientConfig{
 		ctx:                   ctx,
 		config:                &tlsConfig,
@@ -387,6 +409,8 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 		verifier:              verifier,
 		handshakeTimeout:      handshakeTimeout,
 		id:                    id,
+		chachaFirst:           chachaFirst,
+		chachaFirstReality:    chachaFirstReality,
 		fragment:              options.Fragment,
 		fragmentFallbackDelay: time.Duration(options.FragmentFallbackDelay),
 		recordFragment:        options.RecordFragment,

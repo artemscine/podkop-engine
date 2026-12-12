@@ -304,6 +304,10 @@ func (r *Router) NeighborResolver() adapter.NeighborResolver {
 func (r *Router) ResetNetwork() {
 	r.httpClientManager.ResetNetwork()
 	r.dns.ResetNetwork()
+	if r.ruleSetUpdater != nil {
+		// the rule-sets whose last update failed are tried on the new network
+		r.ruleSetUpdater.ResetNetwork()
+	}
 	if r.processCache != nil {
 		r.processCache.Purge()
 	}

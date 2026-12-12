@@ -307,3 +307,127 @@ func TestForgetDetectFlows(t *testing.T) {
 	require.True(t, sample.LastBigAt.IsZero())
 	require.False(t, sample.LastDataAt.IsZero())
 }
+
+// Every connection that ends in the band with no end from the server is kept in BandEnds,
+// its client waiting or not, and told to who listens: a download writes nothing while it
+// waits, and leaves no cut. One the server ended, or outside the band, is not.
+func TestDetectFlowsBandEnds(t *testing.T) {
+	manager := NewManager()
+	var told []string
+	remove := manager.OnBandEnd(func(outbound string) { told = append(told, outbound) })
+	closeFlowWaited(t, manager, C.TypeVLESS, "s", 16<<10, 100, false, 0)
+	closeFlow(t, manager, C.TypeVLESS, "s", 20<<10, 100, false)
+	closeFlowWaited(t, manager, C.TypeVLESS, "s", 16<<10, 100, true, 0)
+	closeFlowWaited(t, manager, C.TypeVLESS, "s", DetectBandHigh+1, 100, false, 0)
+	closeFlowWaited(t, manager, C.TypeVLESS, "s", DetectBandLow-1, 100, false, 0)
+	closeFlowWaited(t, manager, C.TypeDirect, "direct", 16<<10, 100, false, 0)
+	sample, known := manager.DetectFlowsOf("s")
+	require.True(t, known)
+	require.Len(t, sample.BandEnds, 2)
+	require.True(t, sample.BandEnds[0].PendingSince.IsZero(), "its client was not waiting")
+	require.False(t, sample.BandEnds[1].PendingSince.IsZero())
+	require.Len(t, sample.Cuts, 1, "a cut is an end whose client waited")
+	require.Equal(t, []string{"s", "s"}, told)
+	_, known = manager.DetectFlowsOf("direct")
+	require.False(t, known)
+	// no more than the last of them are kept
+	for range 2 * detectCutsPerOutbound {
+		closeFlowWaited(t, manager, C.TypeVLESS, "s", 16<<10, 100, false, 0)
+	}
+	sample, _ = manager.DetectFlowsOf("s")
+	require.Len(t, sample.BandEnds, detectCutsPerOutbound)
+	remove()
+	told = nil
+	closeFlowWaited(t, manager, C.TypeVLESS, "s", 16<<10, 100, false, 0)
+	require.Empty(t, told)
+}
+
+// CloseSilent closes the connections through an outbound that have received nothing since a
+// time, and leaves those that have, and those of other outbounds.
+func TestCloseSilent(t *testing.T) {
+	manager := NewManager()
+	silent := openFlow(t, manager, C.TypeVLESS, "s", 1000, 100)
+	never := openFlow(t, manager, C.TypeVLESS, "s", 0, 100)
+	other := openFlow(t, manager, C.TypeVLESS, "other", 1000, 100)
+	silent.metadata.stamp.downloaded()
+	other.metadata.stamp.downloaded()
+	time.Sleep(20 * time.Millisecond)
+	since := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	active := openFlow(t, manager, C.TypeVLESS, "s", 1000, 100)
+	active.metadata.stamp.downloaded()
+	require.True(t, active.metadata.LastDownload().After(since))
+	require.False(t, silent.metadata.LastDownload().After(since))
+	// one made before the time that never received anything: as old as it is
+	require.Equal(t, never.metadata.CreatedAt, never.metadata.LastDownload())
+	require.Equal(t, 2, manager.CloseSilent("s", since))
+	var left []string
+	for _, connection := range manager.Connections() {
+		left = append(left, connection.Outbound)
+	}
+	require.ElementsMatch(t, []string{"s", "other"}, left)
+	require.Zero(t, manager.CloseSilent("s", since))
+}
+
+// A connection whose client ended the stream first, and whose server does not end it within
+// detectCutWait, is one its client gave up: it is kept in BandEnds while it is still open, told
+// to who listens, and not counted again when it is closed at last. Not when the server ended it
+// meanwhile, nor outside the band.
+func TestDetectFlowsGivenUp(t *testing.T) {
+	saved := detectCutWait
+	detectCutWait = 30 * time.Millisecond
+	defer func() { detectCutWait = saved }()
+	manager := NewManager()
+	told := make(chan string, 8)
+	manager.OnBandEnd(func(outbound string) { told <- outbound })
+	ends := func() int {
+		sample, _ := manager.DetectFlowsOf("s")
+		return len(sample.BandEnds)
+	}
+
+	given := openFlow(t, manager, C.TypeVLESS, "s", 16<<10, 100)
+	given.MarkLocalEOF()
+	select {
+	case outbound := <-told:
+		require.Equal(t, "s", outbound)
+	case <-time.After(3 * time.Second):
+		t.Fatal("a connection its client gave up was not told")
+	}
+	require.Equal(t, 1, ends())
+	require.Equal(t, 1, manager.ConnectionsLen(), "it is still open")
+	sample, _ := manager.DetectFlowsOf("s")
+	require.False(t, sample.LastDataAt.IsZero())
+	require.NoError(t, given.Close())
+	require.Equal(t, 1, ends(), "counted again at its close")
+
+	answered := openFlow(t, manager, C.TypeVLESS, "s", 16<<10, 100)
+	answered.MarkLocalEOF()
+	answered.MarkRemoteEOF()
+	small := openFlow(t, manager, C.TypeVLESS, "s", DetectBandLow-1, 100)
+	small.MarkLocalEOF()
+	big := openFlow(t, manager, C.TypeVLESS, "s", DetectBandHigh+1, 100)
+	big.MarkLocalEOF()
+	receiving := openFlow(t, manager, C.TypeVLESS, "s", 16<<10, 100)
+	receiving.MarkLocalEOF()
+	stop := make(chan struct{})
+	go func() {
+		// its server still sends
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				receiving.metadata.stamp.downloaded()
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}()
+	time.Sleep(150 * time.Millisecond)
+	close(stop)
+	require.Equal(t, 1, ends())
+	select {
+	case outbound := <-told:
+		t.Fatal("told of ", outbound)
+	default:
+	}
+}

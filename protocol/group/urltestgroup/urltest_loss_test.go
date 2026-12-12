@@ -163,7 +163,7 @@ func newModeGroup(t *testing.T, mode string, outbounds []adapter.Outbound, delay
 	for tag, delay := range delays {
 		setResult(group, tag, delay)
 	}
-	group.performUpdateCheck()
+	settle(t, group)
 	return urlTest, group
 }
 
@@ -247,7 +247,7 @@ func TestLossModeProbesBeforeSwitch(t *testing.T) {
 	tcp, _ := selectedTags(group)
 	require.Equal(t, "a", tcp)
 	setResult(group, "b", 20)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, _ = selectedTags(group)
 	require.Equal(t, "a", tcp, "the member in use stays while the probe runs")
 	waitChoice(t, group, "b")
@@ -283,7 +283,7 @@ func TestLossModeFreshCountHoldsBack(t *testing.T) {
 	storeLoss(group, "a", 1000, 0, 50*time.Millisecond)
 	storeLoss(group, "b", 1000, 50, 20*time.Millisecond)
 	setResult(group, "b", 60)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, _ := selectedTags(group)
 	require.Equal(t, "a", tcp)
 }
@@ -366,14 +366,14 @@ func TestBalanceMoves(t *testing.T) {
 	require.Len(t, sources, 3)
 	// c goes down: its device moves at once
 	setResult(group, "c", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.NotEqual(t, "c", memberOf(sources["c"]))
 	// a loses 5 %, and leaves the balance; its device keeps it while active
 	setResult(group, "c", 120)
 	storeLoss(group, "a", 1000, 50, 20*time.Millisecond)
 	storeLoss(group, "b", 1000, 0, 20*time.Millisecond)
 	storeLoss(group, "c", 1000, 0, 20*time.Millisecond)
-	group.performUpdateCheck()
+	settle(t, group)
 	for _, member := range urlTest.Balance() {
 		require.NotEqual(t, "a", member.Tag)
 	}
@@ -399,7 +399,7 @@ func TestLossModeBrokenURLDoesNotHold(t *testing.T) {
 	_, group := newModeGroup(t, modeLoss, members(a, b), map[string]uint16{"a": 100, "b": 300}, nil)
 	group.loss.link = server.URL
 	setResult(group, "b", 20)
-	group.performUpdateCheck()
+	settle(t, group)
 	waitChoice(t, group, "b")
 	require.Equal(t, int32(1), requests.Load())
 	_, failures := group.history.LossAttempt("b")
@@ -441,10 +441,10 @@ func TestBalanceReturnsAfterIdle(t *testing.T) {
 	}
 	onB := deviceOn(t, memberOf, "10.2.0.", "b")
 	setResult(group, "b", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, "a", memberOf(onB))
 	setResult(group, "b", 110)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, "a", memberOf(onB), "not idle yet: it stays")
 	held, err := urlTest.DialContext(sourceContext(onB), N.NetworkTCP, target)
 	require.NoError(t, err)
@@ -512,7 +512,7 @@ func TestBalanceTakeOver(t *testing.T) {
 	for _, member := range append(slices.Clone(balance.tcp), balance.udp...) {
 		require.NotEqual(t, "c", member.Tag())
 	}
-	newGroup.performUpdateCheck()
+	settle(t, newGroup)
 	require.NotEqual(t, "c", memberOf(newTest, newGroup, onC))
 }
 
@@ -635,7 +635,7 @@ func TestBalanceDownloadTestOnEntry(t *testing.T) {
 	for tag, delay := range map[string]uint16{"a": 100, "b": 110, "c": 120} {
 		setResult(group, tag, delay)
 	}
-	group.performUpdateCheck()
+	settle(t, group)
 	var tags []string
 	for _, member := range urlTest.Balance() {
 		tags = append(tags, member.Tag)

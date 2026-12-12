@@ -38,18 +38,18 @@ func TestReferencesFollowTheChoice(t *testing.T) {
 
 	// the fastest for TCP carries no UDP: both are referenced
 	setResult(group, "tcp", 100)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, []string{"tcp", "b"}, outboundReferences(t, urlTest))
 
 	// no outbound answers: the fallback is the choice
 	for _, tag := range []string{"a", "b", "tcp"} {
 		setResult(group, tag, 0)
 	}
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, []string{"f"}, outboundReferences(t, urlTest))
 
 	setResult(group, "a", 200)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, []string{"a"}, outboundReferences(t, urlTest))
 
 	// before its start a group references nothing, as upstream's

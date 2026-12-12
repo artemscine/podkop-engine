@@ -407,6 +407,62 @@ func TestFallbackPrimaryTimeout(t *testing.T) {
 	}
 }
 
+// A query whose caller gives it no more than the time of the server's turn (the lookup of
+// the name of a DoH server inside that server's own turn) is split: the server has half,
+// the provider the rest, and the failure of the server is counted. The caller's deadline
+// used to end the server's turn: the provider was never asked, and nothing was counted.
+func TestFallbackWithinAShortDeadline(t *testing.T) {
+	t.Parallel()
+	transport, state, _ := newFallbackTest(testResolver(t, mDNS.RcodeSuccess))
+	transport.serve(func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	const given = time.Second
+	for attempt := 1; attempt <= fallbackDownAfter; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), given)
+		startAt := time.Now()
+		got, err := fallbackTestAnswer(exchangeWithFallback(ctx, context.Background(), nil, transport, state, freshTestQuery()))
+		elapsed := time.Since(startAt)
+		cancel()
+		if got != "provider" || err != nil {
+			t.Fatalf("attempt %d: answered by %q (%v), want the provider", attempt, got, err)
+		}
+		if elapsed < given/2-50*time.Millisecond || elapsed >= given {
+			t.Errorf("attempt %d: answered after %v, want about half of %v", attempt, elapsed, given)
+		}
+		if got := state.testState(); got.failures != attempt && !got.down {
+			t.Errorf("attempt %d: state %+v, want the failure counted", attempt, got)
+		}
+	}
+	if got := state.testState(); !got.down {
+		t.Errorf("state %+v, want the server set aside after %d failures", got, fallbackDownAfter)
+	}
+	// set aside: the provider answers at once
+	ctx, cancel := context.WithTimeout(context.Background(), given)
+	defer cancel()
+	startAt := time.Now()
+	got, err := fallbackTestAnswer(exchangeWithFallback(ctx, context.Background(), nil, transport, state, freshTestQuery()))
+	if got != "provider" || err != nil || time.Since(startAt) > given/4 {
+		t.Errorf("answered by %q (%v) after %v, want the provider at once", got, err, time.Since(startAt))
+	}
+
+	// a caller that gives more than the server's turn is not split
+	ctx, cancel = context.WithTimeout(context.Background(), fallbackPrimaryTimeout+time.Second)
+	defer cancel()
+	if got := primaryTimeoutWithin(ctx); got != fallbackPrimaryTimeout {
+		t.Errorf("the turn of the server within a long deadline: %v", got)
+	}
+	if got := primaryTimeoutWithin(context.Background()); got != fallbackPrimaryTimeout {
+		t.Errorf("the turn of the server without a deadline: %v", got)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if got := primaryTimeoutWithin(ctx); got < 900*time.Millisecond || got > time.Second {
+		t.Errorf("the turn of the server within 2 s: %v", got)
+	}
+}
+
 // Client.exchangeTransport and exchangeTransportAsync, the path of queries hijacked from
 // clients: every query gets one answer, through the fallback when the server has one.
 func TestExchangeTransportFallback(t *testing.T) {

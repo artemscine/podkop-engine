@@ -65,12 +65,15 @@ type fingerprintDial interface {
 	// done ends the dial: what it held for the others is released.
 	done()
 	// attempt returns the configuration for the handshake over conn, and whether the
-	// ClientHello is to be watched.
-	attempt(conn net.Conn) (config Config, watched bool)
+	// search follows the attempt: not while it rests. The ClientHello is watched either
+	// way (dial_fallback.go).
+	attempt(conn net.Conn) (config Config, searching bool)
 	// answered tells that the handshake of the last attempt succeeded.
 	answered()
 	// unanswered tells that the ClientHello of the last attempt got no acknowledgment.
-	// It reports whether to dial again, and the error of the dial when not.
+	// It reports whether to dial again, and the error of the dial when not. Of an attempt
+	// the search did not follow it asks for none: the dial makes the connection once more
+	// by itself.
 	unanswered(destination M.Socksaddr) (again bool, err error)
 	// failed tells that the handshake of the last attempt failed with err though its
 	// ClientHello was not left unanswered. It reports whether to dial again.

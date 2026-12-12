@@ -33,6 +33,10 @@ type URLTestOutboundOptions struct {
 	LossThreshold float64            `json:"loss_threshold,omitempty"`
 	BalanceSize   int                `json:"balance_size,omitempty"`
 	BalanceIdle   badoption.Duration `json:"balance_idle,omitempty"`
+	// UDPTest are DNS servers, host:port (podkop-engine): with them the group judges the UDP
+	// of each member by a DNS question over UDP through it, and the choice for UDP passes
+	// over a member whose UDP does not get through
+	UDPTest badoption.Listable[string] `json:"udp_test,omitempty"`
 }
 
 type URLTestFallbackRecoveryOptions struct {

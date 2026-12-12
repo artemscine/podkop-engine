@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/sagernet/sing/common/control"
 
@@ -49,6 +50,14 @@ func skipWithoutCapture(t *testing.T, err error) {
 	if err != nil && strings.Contains(err.Error(), "operation not permitted") {
 		t.Skip("no CAP_NET_RAW: ", err)
 	}
+}
+
+// The kernel reads the protocol of a packet socket in the byte order of the network: the
+// high byte first in memory, whatever the order of the processor. (The tests of the capture
+// below are the proof on a big-endian one: with the bytes swapped there they count nothing.)
+func TestHtonsBytes(t *testing.T) {
+	value := htons(unix.ETH_P_ALL)
+	require.Equal(t, [2]byte{0x00, 0x03}, *(*[2]byte)(unsafe.Pointer(&value)))
 }
 
 // The probe connection of a context: a small receive buffer, and every byte of it counted

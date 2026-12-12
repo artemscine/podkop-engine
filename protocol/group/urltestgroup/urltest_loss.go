@@ -230,7 +230,7 @@ func (g *URLTestGroup) memberAlive(member adapter.Outbound) bool {
 	if history == nil {
 		return false
 	}
-	frozenAt, isFrozen := g.frozen.Load()[tag]
+	frozenAt, isFrozen := g.frozenAt(tag)
 	return !isFrozen || history.Time.After(frozenAt)
 }
 
@@ -300,7 +300,7 @@ func (g *URLTestGroup) needsSwitchProbe(tag string) bool {
 	if notCounted := g.history.LossNotCounted(tag); !notCounted.IsZero() && time.Since(notCounted) < lossNotCountedRest {
 		return false
 	}
-	if started, probed := g.switchProbed.Load(tag); probed && time.Since(started.(time.Time)) < g.lossRest() {
+	if started, probed := g.state(tag).switchProbed.load(); probed && time.Since(started) < g.lossRest() {
 		return false
 	}
 	if last, failures := g.history.LossAttempt(tag); failures > 0 && time.Since(last) < g.lossRest() {
@@ -386,8 +386,8 @@ func (g *URLTestGroup) probeLoss(tag string, member adapter.Outbound, size int64
 // time, whatever the far end does; one that did not (a dial that does not end with its context)
 // holds back no switch any longer.
 func (g *URLTestGroup) switchProbeRuns(tag string) bool {
-	started, running := g.switchProbes.Load(tag)
-	return running && time.Since(started.(time.Time)) < lossSlotWait+lossProbeTime
+	started, running := g.state(tag).switchProbe.load()
+	return running && time.Since(started) < lossSlotWait+lossProbeTime
 }
 
 // startSwitchProbe probes, in the background, a member the group would switch to, and asks
@@ -396,16 +396,17 @@ func (g *URLTestGroup) switchProbeRuns(tag string) bool {
 // probe of a member at a time.
 func (g *URLTestGroup) startSwitchProbe(tag string, member adapter.Outbound) {
 	started := time.Now()
-	if earlier, running := g.switchProbes.LoadOrStore(tag, started); running {
-		if g.switchProbeRuns(tag) || !g.switchProbes.CompareAndSwap(tag, earlier, started) {
+	state := g.state(tag)
+	if earlier, began := state.switchProbe.begin(started); !began {
+		if g.switchProbeRuns(tag) || !state.switchProbe.replace(earlier, started) {
 			return
 		}
 	}
-	g.switchProbed.Store(tag, started)
+	state.switchProbed.store(started)
 	go func() {
 		g.probeLoss(tag, member, urltest.LossProbeLarge, false)
 		// before the selection it asks for, which would wait for it
-		g.switchProbes.CompareAndDelete(tag, started)
+		state.switchProbe.end(started)
 		if g.ctx.Err() == nil {
 			g.requestUpdateCheck()
 		}
@@ -476,6 +477,6 @@ func (g *URLTestGroup) balanceRecovered(member adapter.Outbound, network string)
 	if g.fallbackRecovered(basegroup.RealTag(member, network)) {
 		return true
 	}
-	confirmed, alive := g.selectRecoveryAmong(network, g.skipFrozen(nil), true)
+	confirmed, alive := g.selectRecoveryAmong(network, g.skipFrozen(), true)
 	return !alive || confirmed.Type() == C.TypeBlock
 }

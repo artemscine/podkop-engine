@@ -50,6 +50,11 @@ type Manager struct {
 	// not of what the tag means now (ForgetDetectFlows); guarded by closedConnectionsAccess
 	detectForgotten map[string]time.Time
 
+	// bandEndListeners are told the outbound of each connection kept in BandEnds (OnBandEnd)
+	bandEndAccess    sync.Mutex
+	bandEndListeners map[int]func(outbound string)
+	bandEndNext      int
+
 	eventSubscriber *observable.Subscriber[ConnectionEvent]
 	eventObserver   *observable.Observer[ConnectionEvent]
 }
@@ -63,8 +68,13 @@ const (
 	detectCutsPerOutbound = 16
 
 	detectPendingGap = 5 * time.Second
-	detectCutWait    = 3 * time.Second
 )
+
+// detectCutWait: how long a client has waited for the server at the close for the connection to
+// be a cut (detectStamp), and how long after a client ended the stream first the end of the
+// server is waited for before the connection is one its client gave up (givenUp). A variable for
+// the tests.
+var detectCutWait = 3 * time.Second
 
 // DetectFlow is a closed connection the block detector may read as cut on the way: it received
 // DetectBandLow to DetectBandHigh bytes, the server did not end it, and its client was waiting for
@@ -90,6 +100,15 @@ type DetectFlowSample struct {
 	// when the newest connection that received anything was opened: a connection that closes late
 	// says nothing of the handshakes made after it opened
 	LastDataAt time.Time
+	// BandEnds are the last detectCutsPerOutbound connections that ended in the band with no end
+	// from the server, whether their client was waiting (those are in Cuts too) or not, the oldest
+	// first; PendingSince is zero for one whose client was not. A client that only reads (a
+	// download) writes nothing after a cut and leaves no cut, but through a server whose
+	// connections are all cut there every one of them ends in the band, and none above it.
+	// A connection ends here when it is closed, or when its client ended the stream and the end
+	// of the server did not follow within detectCutWait (givenUp): such a connection stays open
+	// until the server's side times out, minutes later. ClosedAt is then when it was given up.
+	BandEnds []DetectFlow
 }
 
 func NewManager() *Manager {
@@ -156,10 +175,15 @@ func (m *Manager) leave(tracker Tracker) {
 	}
 	m.closedConnections.PushBack(metadataCopy)
 	// only the trackers of TCP connections are of this type (podkop-engine)
+	var bandEnd bool
 	if conn, isConn := tracker.(*connTracker); isConn {
-		m.recordDetectFlow(metadata, conn.remoteEOF.Load(), closedAt)
+		// one its client gave up is in BandEnds already (givenUp)
+		bandEnd = m.recordDetectFlow(metadata, conn.remoteEOF.Load(), closedAt, conn.ended.Load())
 	}
 	m.closedConnectionsAccess.Unlock()
+	if bandEnd {
+		m.tellBandEnd(metadata.Outbound)
+	}
 	m.eventSubscriber.Emit(ConnectionEvent{
 		Type:     ConnectionEventClosed,
 		ID:       metadata.ID,
@@ -228,18 +252,19 @@ func (m *Manager) CloseAllConnections() {
 	})
 }
 
-// recordDetectFlow adds a closed TCP connection to what the block detector reads. The caller holds
+// recordDetectFlow adds a closed TCP connection to what the block detector reads, and tells
+// whether it ended in the band with no end from the server (BandEnds). The caller holds
 // closedConnectionsAccess.
-func (m *Manager) recordDetectFlow(metadata *TrackerMetadata, remoteEOF bool, closedAt time.Time) {
+func (m *Manager) recordDetectFlow(metadata *TrackerMetadata, remoteEOF bool, closedAt time.Time, ended bool) bool {
 	if metadata.OutboundType == C.TypeDirect || metadata.OutboundType == C.TypeBlock {
-		return
+		return false
 	}
 	if forgotten, isForgotten := m.detectForgotten[metadata.Outbound]; isForgotten && metadata.CreatedAt.Before(forgotten) {
-		return
+		return false
 	}
 	download := metadata.Download.Load()
 	if download == 0 {
-		return
+		return false
 	}
 	sample := m.detectFlows[metadata.Outbound]
 	if sample == nil {
@@ -253,21 +278,138 @@ func (m *Manager) recordDetectFlow(metadata *TrackerMetadata, remoteEOF bool, cl
 	case download > DetectBandHigh:
 		sample.LastBigAt = closedAt
 	case download >= DetectBandLow && !remoteEOF:
+		flow := DetectFlow{
+			Download:  download,
+			Upload:    metadata.Upload.Load(),
+			CreatedAt: metadata.CreatedAt,
+			ClosedAt:  closedAt,
+		}
 		pendingSince, waited := metadata.stamp.waitedAt(closedAt)
-		if !waited {
-			return
+		if waited {
+			flow.PendingSince = pendingSince
+			sample.Cuts = appendDetectFlow(sample.Cuts, flow)
 		}
-		if len(sample.Cuts) >= detectCutsPerOutbound {
-			sample.Cuts = append(sample.Cuts[:0], sample.Cuts[1:]...)
+		if ended {
+			return false
 		}
-		sample.Cuts = append(sample.Cuts, DetectFlow{
-			Download:     download,
-			Upload:       metadata.Upload.Load(),
-			CreatedAt:    metadata.CreatedAt,
-			ClosedAt:     closedAt,
-			PendingSince: pendingSince,
-		})
+		sample.BandEnds = appendDetectFlow(sample.BandEnds, flow)
+		return true
 	}
+	return false
+}
+
+// givenUp takes a TCP connection whose client ended the stream detectCutWait ago while the server
+// has not: when it is still open, has received what is in the band, and nothing since, it is kept
+// in BandEnds as one that ended there, and who listens is told. Its close, when it comes, is not
+// counted again.
+func (m *Manager) givenUp(tracker *connTracker) {
+	metadata := &tracker.metadata
+	if metadata.OutboundType == C.TypeDirect || metadata.OutboundType == C.TypeBlock {
+		return
+	}
+	now := time.Now()
+	m.closedConnectionsAccess.Lock()
+	if _, open := m.connections.Load(metadata.ID); !open || tracker.remoteEOF.Load() || tracker.ended.Swap(true) {
+		m.closedConnectionsAccess.Unlock()
+		return
+	}
+	if forgotten, isForgotten := m.detectForgotten[metadata.Outbound]; isForgotten && metadata.CreatedAt.Before(forgotten) {
+		m.closedConnectionsAccess.Unlock()
+		return
+	}
+	download := metadata.Download.Load()
+	if download < DetectBandLow || download > DetectBandHigh || metadata.LastDownload().After(now.Add(-detectCutWait)) {
+		// outside the band, or the server still sends: not given up there
+		tracker.ended.Store(false)
+		m.closedConnectionsAccess.Unlock()
+		return
+	}
+	sample := m.detectFlows[metadata.Outbound]
+	if sample == nil {
+		sample = new(DetectFlowSample)
+		m.detectFlows[metadata.Outbound] = sample
+	}
+	if metadata.CreatedAt.After(sample.LastDataAt) {
+		sample.LastDataAt = metadata.CreatedAt
+	}
+	sample.BandEnds = appendDetectFlow(sample.BandEnds, DetectFlow{
+		Download:  download,
+		Upload:    metadata.Upload.Load(),
+		CreatedAt: metadata.CreatedAt,
+		ClosedAt:  now,
+	})
+	m.closedConnectionsAccess.Unlock()
+	m.tellBandEnd(metadata.Outbound)
+}
+
+// appendDetectFlow keeps the last detectCutsPerOutbound flows.
+func appendDetectFlow(flows []DetectFlow, flow DetectFlow) []DetectFlow {
+	if len(flows) >= detectCutsPerOutbound {
+		flows = append(flows[:0], flows[1:]...)
+	}
+	return append(flows, flow)
+}
+
+// OnBandEnd registers a function that is told, off the locks of the manager, the tag of the
+// outbound of each connection kept in BandEnds, and returns what removes it (podkop-engine).
+func (m *Manager) OnBandEnd(listener func(outbound string)) (remove func()) {
+	m.bandEndAccess.Lock()
+	defer m.bandEndAccess.Unlock()
+	if m.bandEndListeners == nil {
+		m.bandEndListeners = make(map[int]func(outbound string))
+	}
+	id := m.bandEndNext
+	m.bandEndNext++
+	m.bandEndListeners[id] = listener
+	return func() {
+		m.bandEndAccess.Lock()
+		delete(m.bandEndListeners, id)
+		m.bandEndAccess.Unlock()
+	}
+}
+
+func (m *Manager) tellBandEnd(outbound string) {
+	m.bandEndAccess.Lock()
+	listeners := make([]func(string), 0, len(m.bandEndListeners))
+	for _, listener := range m.bandEndListeners {
+		listeners = append(listeners, listener)
+	}
+	m.bandEndAccess.Unlock()
+	for _, listener := range listeners {
+		listener(outbound)
+	}
+}
+
+// DetectFlowsOf is DetectFlows for one outbound.
+func (m *Manager) DetectFlowsOf(tag string) (DetectFlowSample, bool) {
+	m.closedConnectionsAccess.Lock()
+	defer m.closedConnectionsAccess.Unlock()
+	sample := m.detectFlows[tag]
+	if sample == nil {
+		return DetectFlowSample{}, false
+	}
+	copied := *sample
+	copied.Cuts = slices.Clone(sample.Cuts)
+	copied.BandEnds = slices.Clone(sample.BandEnds)
+	return copied, true
+}
+
+// CloseSilent closes the open connections through the outbound that have received nothing
+// since the time, and returns how many (podkop-engine): for a group that has left an outbound
+// that stopped answering. A connection that still receives is left alone.
+func (m *Manager) CloseSilent(outbound string, since time.Time) int {
+	var silent []Tracker
+	m.connections.Range(func(_ uuid.UUID, tracker Tracker) bool {
+		metadata := tracker.Metadata()
+		if metadata.Outbound == outbound && !metadata.LastDownload().After(since) {
+			silent = append(silent, tracker)
+		}
+		return true
+	})
+	for _, tracker := range silent {
+		tracker.Close()
+	}
+	return len(silent)
 }
 
 // DetectFlows returns what the block detector reads of the closed TCP connections, by outbound
@@ -280,6 +422,7 @@ func (m *Manager) DetectFlows() map[string]DetectFlowSample {
 	for tag, sample := range m.detectFlows {
 		copied := *sample
 		copied.Cuts = slices.Clone(sample.Cuts)
+		copied.BandEnds = slices.Clone(sample.BandEnds)
 		samples[tag] = copied
 	}
 	return samples

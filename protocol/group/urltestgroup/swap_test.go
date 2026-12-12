@@ -45,8 +45,8 @@ func TestURLTestTakeOver(t *testing.T) {
 	old.group.history.StoreURLTestHistory("b", history.LoadURLTestHistory("b"))
 	old.group.performUpdateCheck()
 	require.Equal(t, "a", old.group.selectedOutboundTCP.Load().Tag())
-	old.group.setFrozen("a", time.Now())
-	old.group.setFrozen("b", time.Now())
+	old.group.setFrozen("a", time.Now(), false)
+	old.group.setFrozen("b", time.Now(), false)
 
 	// b is another object under its tag now, c is new and faster than a by far once tested
 	b2 := newTestMember(C.TypeVLESS, "b", dialWorking)
@@ -55,8 +55,8 @@ func TestURLTestTakeOver(t *testing.T) {
 	next.TakeOver(old)
 	require.Same(t, adapter.Outbound(a), next.group.selectedOutboundTCP.Load())
 	require.Same(t, adapter.Outbound(a), next.group.selectedOutboundUDP.Load())
-	require.Contains(t, next.group.frozen.Load(), "a")
-	require.NotContains(t, next.group.frozen.Load(), "b", "b is another server now")
+	require.Contains(t, frozenTags(next.group), "a")
+	require.NotContains(t, frozenTags(next.group), "b", "b is another server now")
 
 	history.DeleteURLTestHistory("b") // as the backend forgets the result of a changed server
 	next.group.PostStart()
@@ -71,6 +71,48 @@ func TestURLTestTakeOver(t *testing.T) {
 	other.TakeOver(&group.Selector{})
 	require.Nil(t, other.group.selectedOutboundTCP.Load())
 	require.False(t, other.group.hotStart)
+}
+
+func TestURLTestTakeOverKeepsOnlyMatchingProbeEvidence(t *testing.T) {
+	dashboard := urltest.NewHistoryStorage()
+	member := newTestMember(C.TypeVLESS, "a", dialWorking)
+	makeGroup := func(server, download string) *URLTest {
+		s := newSwapGroup(t, dashboard, "https://example.org/check", member)
+		s.group.udpServers = []M.Socksaddr{M.ParseSocksaddr(server)}
+		s.group.downloadLink = download
+		return s
+	}
+	old := makeGroup("192.0.2.1:53", "https://example.org/download")
+	now := time.Now()
+	old.group.history.StoreURLTestSample("a", 1, 1, 10, now)
+	old.group.memberUp("a", &adapter.URLTestHistory{Time: now, Delay: 10})
+	old.group.storeUDP("a", urltest.UDPResult{At: now, Passed: false})
+	old.group.setFrozen("a", now, true)
+	old.group.setFrozen("a", now, true)
+
+	same := makeGroup("192.0.2.1:53", old.group.downloadLink)
+	same.TakeOver(old)
+	require.True(t, same.group.udpDown("a"))
+	require.True(t, same.group.state("a").frozenSlow.Load())
+	require.Equal(t, 2, same.group.state("a").frozenStops)
+	require.EqualValues(t, 1, same.group.held.Load())
+	changed := makeGroup("192.0.2.2:53", "https://example.org/other")
+	changed.TakeOver(old)
+	require.True(t, changed.group.alive("a"))
+	_, tested := changed.group.history.LoadUDPResult("a")
+	require.False(t, tested)
+	require.Empty(t, frozenTags(changed.group))
+
+	// A later verdict is published, but it does not change the successor's
+	// choice. Expiring old medians in place must leave its window intact too.
+	old.group.storeUDP("a", urltest.UDPResult{At: now, Passed: true})
+	report, tested := dashboard.LoadUDPResult("a")
+	require.True(t, tested && report.Passed)
+	require.True(t, same.group.udpDown("a"))
+	old.group.history.StoreURLTestSample("a", 2, 1, 80, now.Add(urltest.LeastWindow))
+	least, loaded := same.group.history.LoadURLTestLeast("a", now)
+	require.True(t, loaded)
+	require.Equal(t, uint16(10), least)
 }
 
 // The first round of a group that took over tests the members without a result a few at a
@@ -193,7 +235,7 @@ func TestURLTestMembersInUse(t *testing.T) {
 	require.Empty(t, group.MembersInUse())
 
 	// what the group dials past its choice while that waits counts for the member it dialed
-	group.group.deleteHistory("a")
+	group.group.memberDown("a", time.Now())
 	group.group.downloadLink = "http://127.0.0.1:1/"
 	third, err := group.DialContext(context.Background(), N.NetworkTCP, destination)
 	require.NoError(t, err)

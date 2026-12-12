@@ -8,8 +8,9 @@ import (
 // CopyMemberFrom copies the requested evidence for one unchanged member into a
 // successor's store. Callers must match the member object and the URLs/schedule
 // before copying checks, the download URL before downloads, and the loss URL
-// before losses. Mutable samples and maps are copied, never shared with a round
-// that may still be finishing in the retiring group.
+// before losses. The independent UDP verdict is copied separately when its
+// servers match. Mutable samples, medians and maps are never shared with a
+// round that may still be finishing in the retiring group.
 func (s *HistoryStorage) CopyMemberFrom(from *HistoryStorage, tag string, checks, downloads, losses bool) {
 	if from == nil || from == s {
 		return
@@ -23,10 +24,12 @@ func (s *HistoryStorage) CopyMemberFrom(from *HistoryStorage, tag string, checks
 	failure, failed := from.detail.failures[tag]
 	download, downloaded := from.detail.downloads[tag]
 	var samples []Sample
+	var medians []storedDelay
 	var links map[string]bool
 	keep := from.detail.keeps[tag]
 	if checks {
 		samples = slices.Clone(from.detail.samples[tag])
+		medians = slices.Clone(from.detail.medians[tag])
 		links = maps.Clone(from.detail.links[tag])
 	}
 	var loss *lossState
@@ -47,6 +50,7 @@ func (s *HistoryStorage) CopyMemberFrom(from *HistoryStorage, tag string, checks
 			delete(s.detail.failures, tag)
 		}
 		s.detail.samples[tag], s.detail.keeps[tag], s.detail.links[tag] = samples, keep, links
+		s.detail.medians[tag] = medians
 	}
 	if downloads {
 		if downloaded {

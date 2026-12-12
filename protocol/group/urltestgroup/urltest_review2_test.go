@@ -131,7 +131,7 @@ func TestURLTestConfirmLocalNetworkErrorAcrossAShortOutage(t *testing.T) {
 	time.Sleep(2 * localFailureGrace)
 	require.NotNil(t, group.history.LoadURLTestHistory("member"), "judged after the outage for a failure of its beginning")
 	require.Equal(t, "member", group.selectedOutboundTCP.Load().Tag())
-	_, waiting := group.localFailures.Load("member")
+	waiting := group.state("member").localFailure.Load()
 	require.False(t, waiting, "the failure was not looked at")
 }
 

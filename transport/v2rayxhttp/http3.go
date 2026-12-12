@@ -158,14 +158,25 @@ func (c *http3Connection) release(lane *http3Lane) {
 type laneBody struct {
 	io.ReadCloser
 	release func()
+	// stop takes release off the context of the request. The packets a session
+	// uploads are requests under one context, the session's: it kept a function
+	// for every finished one until the session ended (lab: 17 MB an hour at
+	// 1 MB/s of upload).
+	stop func() bool
 }
 
 func (b *laneBody) Close() error {
 	err := b.ReadCloser.Close()
+	b.stop()
 	b.release()
 	return err
 }
 
+// The most the receive window of a stream grows to is taken at each new connection by the
+// memory the system can still give then (window.go); 0 leaves quic-go's. With the Chrome
+// profile the windows a connection announces are Chrome's whatever is asked (6 MiB a
+// stream, 15 MiB the connection: quic-go's chromeParrot), and this sets only how far they
+// may grow.
 func newHTTP3Connections(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig tls.Config, keepAlivePeriod time.Duration) (func() pooledConnection, error) {
 	stdConfig, err := tls.STDConfigForQUIC(tlsConfig)
 	if err != nil {
@@ -203,11 +214,18 @@ func newHTTP3Connections(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig tls.
 		ChromeParrot:            chromeParrot,
 	}
 	return func() pooledConnection {
+		connectionConfig := quicConfig
+		if window := streamWindow(); window > 0 {
+			connectionConfig = quicConfig.Clone()
+			connectionConfig.MaxStreamReceiveWindow = uint64(window)
+			// quic-go starts a stream at 512 KiB; a smaller most is the start as well
+			connectionConfig.InitialStreamReceiveWindow = uint64(min(window, 512*1024))
+		}
 		connection := &http3Connection{}
 		connection.newTransport = func(lane *http3Lane) *http3.Transport {
 			return &http3.Transport{
 				TLSClientConfig: stdConfig,
-				QUICConfig:      quicConfig,
+				QUICConfig:      connectionConfig,
 				Dial: func(ctx context.Context, addr string, tlsConfig *tls.STDConfig, quicConfig *quic.Config) (*quic.Conn, error) {
 					// The connection is shared: the session whose request started
 					// the dial must not take it down, by closing, for the sessions
@@ -261,9 +279,10 @@ func (c *http3Connection) roundTrip(request *http.Request) (*http.Response, erro
 		release()
 		return nil, err
 	}
-	response.Body = &laneBody{response.Body, release}
+	body := &laneBody{ReadCloser: response.Body, release: release}
 	// a request given up by its context frees its stream as well
-	context.AfterFunc(request.Context(), release)
+	body.stop = context.AfterFunc(request.Context(), release)
+	response.Body = body
 	return response, nil
 }
 

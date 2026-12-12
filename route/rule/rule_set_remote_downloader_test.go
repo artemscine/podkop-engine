@@ -141,3 +141,31 @@ func TestRemoteRuleSetDownloaderInBox(t *testing.T) {
 	require.Less(t, took, 15*time.Second, logs.dump())
 	require.Equal(t, 1, logs.count("through helper"), logs.dump())
 }
+
+// A "not found" of the server of the list itself, over HTTPS, ends the download through
+// the ways: the way that brought it is not held to have failed, and the next way is not
+// tried.
+func TestRemoteRuleSetDownloaderNotFound(t *testing.T) {
+	list := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no such list", http.StatusNotFound)
+	}))
+	defer list.Close()
+	var secondAsked atomic.Bool
+	second := list.Client().Transport.(*http.Transport).Clone()
+	second.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		secondAsked.Store(true)
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}
+	downloader := testRuleSetDownloader([]string{"first", "second"}, map[string]adapter.HTTPTransport{
+		"first":  testWay{list.Client().Transport.(*http.Transport)},
+		"second": testWay{second},
+	})
+	set := rule.NewRemoteRuleSetForTest(list.URL, downloader)
+	err := set.FetchForTest(context.Background(), false)
+	require.ErrorContains(t, err, "404")
+	require.False(t, secondAsked.Load())
+	parsed, _ := url.Parse(list.URL)
+	ways, together := downloader.Ways(parsed.Hostname())
+	require.Equal(t, []string{"first", "second"}, ways)
+	require.False(t, together, "the way that brought the answer of the server is held to have failed")
+}

@@ -58,6 +58,9 @@ type Router struct {
 	providers *providerSet
 	// ipv6IfNoIPv4 is dns.ipv6_if_no_ipv4 (podkop-engine, dns/client_ipv6.go)
 	ipv6IfNoIPv4 bool
+	// addressOnly: the rule-sets of addresses only told in the log (podkop-engine,
+	// address_only_rule_set.go)
+	addressOnly addressOnlyWarnings
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOptions) (*Router, error) {
@@ -215,6 +218,7 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
 		for _, warning := range validationWarnings {
 			r.logger.Warn(warning)
 		}
+		r.warnAddressOnlyRuleSets(router)
 	}
 	err = validateRuleActionServers(r.rawRules, r.transport)
 	if err != nil {
@@ -252,6 +256,7 @@ func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.Rule
 	if len(r.rawRules) == 0 {
 		return nil
 	}
+	r.warnAddressOnlyUpdate(tag, metadata)
 	router := service.FromContext[adapter.Router](r.ctx)
 	if router == nil {
 		return E.New("router service not found")
@@ -1295,6 +1300,9 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	} else if !exchangeCtx.legacyDNSMode {
 		exchangeResult := r.exchangeWithRules(ctx, exchangeCtx.rules, message, options, true)
 		response, transport, err = exchangeResult.response, exchangeResult.transport, exchangeResult.err
+		if err != nil && exchangeResult.rejectAction == nil && !IsLoggedFailure(err) {
+			r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+		}
 	} else {
 		response, transport, err = r.exchangeLegacy(ctx, exchangeCtx, message, options)
 	}
@@ -1321,6 +1329,9 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 		})
 	} else if !exchangeCtx.legacyDNSMode {
 		r.exchangeWithRulesAsync(ctx, exchangeCtx.rules, message, options, true, func(result exchangeWithRulesResult) {
+			if result.err != nil && result.rejectAction == nil && !IsLoggedFailure(result.err) {
+				r.logger.ErrorContext(ctx, E.Cause(result.err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+			}
 			r.finishExchangeAsync(message, options, result.transport, result.response, result.err, callback)
 		})
 	} else {
@@ -1506,6 +1517,9 @@ func (r *Router) ResetNetwork() {
 	}
 	if r.providers != nil {
 		r.providers.forget() // the output device may have changed
+	}
+	if client, isClient := r.client.(*Client); isClient {
+		client.silent.reset()
 	}
 }
 
@@ -1759,9 +1773,9 @@ func validateLegacyDNSModeDisabledDefaultRule(router adapter.Router, rule option
 			if err != nil {
 				return dnsRuleResponseUse{}, err
 			}
-			if metadata.ContainsIPCIDRRule && !metadata.ContainsNonIPCIDRRule {
-				return dnsRuleResponseUse{}, E.New(deprecated.OptionLegacyDNSAddressFilter.MessageWithLink())
-			}
+			// podkop-engine: a set of addresses only matches nothing here and is told in the
+			// log, where upstream refuses it (address_only_rule_set.go)
+			_ = metadata
 		}
 	}
 	if rule.RuleSetIPCIDRAcceptEmpty { //nolint:staticcheck

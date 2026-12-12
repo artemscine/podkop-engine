@@ -113,10 +113,7 @@ func (s *firstStand) settled(t *testing.T) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		busy := s.group.lossRunning.Load() || s.group.updatePending.Load()
-		s.group.switchProbes.Range(func(_, _ any) bool {
-			busy = true
-			return false
-		})
+		busy = busy || anySwitchProbe(s.group)
 		return !busy
 	}, 20*time.Second, 10*time.Millisecond)
 }
@@ -170,7 +167,7 @@ func TestFirstLossProbeOnceAnInterval(t *testing.T) {
 	due := func(large time.Duration) {
 		for _, tag := range []string{"a", "b"} {
 			// the large probe, and the last attempt, that long ago
-			s.group.switchProbed.Store(tag, time.Now().Add(-large))
+			s.group.state(tag).switchProbed.store(time.Now().Add(-large))
 			s.group.history.StoreLossSample(tag, urltest.LossSample{At: time.Now().Add(-s.group.lossRest() - time.Second), Segments: 20})
 		}
 		s.group.idleForTest()
@@ -204,11 +201,11 @@ func TestLossProbeSize(t *testing.T) {
 	group.usedSince.Store(time.Now())
 	storeLoss(group, "a", lossMinSegments-1, 5, 20*time.Millisecond)
 	require.EqualValues(t, urltest.LossProbeLarge, size(), "a count too small to decide by")
-	group.switchProbed.Store("a", time.Now())
+	group.state("a").switchProbed.store(time.Now())
 	require.EqualValues(t, urltest.LossProbeLarge, size(), "given up for want of its turn")
 	group.history.StoreLossFailure("a", time.Now())
 	require.EqualValues(t, urltest.LossProbeSmall, size(), "had one")
-	group.switchProbed.Delete("a")
+	group.state("a").switchProbed.clear()
 	storeLoss(group, "a", 1, 0, 20*time.Millisecond)
 	require.EqualValues(t, urltest.LossProbeSmall, size(), "a count to decide by")
 	group.history.DeleteURLTestHistory("a")
@@ -252,7 +249,7 @@ func TestFirstLossProbeRunsOnce(t *testing.T) {
 		_, large := s.sizes()
 		return large == 1
 	}, 10*time.Second, 10*time.Millisecond)
-	_, running := s.group.switchProbes.Load("a")
+	_, running := s.group.state("a").switchProbe.load()
 	require.True(t, running, "a selection that would switch to a waits for it")
 	started := time.Now()
 	s.group.firstLossProbe("a", s.members["a"])

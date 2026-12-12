@@ -163,6 +163,7 @@ func startTestStore(storage *fakeStorage, inet4Range string, inet6Range string) 
 	}
 	store := NewTableStore(context.Background(), logger.NOP(), prefix4, prefix6)
 	store.manual = true
+	store.startOffset = fromTheFirst
 	store.idleTicks = testIdle
 	store.protectTicks = testProtect
 	store.startTick = testIdle + 2
@@ -172,6 +173,10 @@ func startTestStore(storage *fakeStorage, inet4Range string, inet6Range string) 
 	}
 	return store, store.Start()
 }
+
+// fromTheFirst begins an empty range at its first address, so that the tests can name
+// the addresses they expect.
+func fromTheFirst(uint32) uint32 { return 0 }
 
 func (s *TableStore) advance(ticks uint32) {
 	s.tick.Add(ticks)
@@ -1338,5 +1343,93 @@ func BenchmarkStore(b *testing.B) {
 		for i := 0; b.Loop(); i++ {
 			store.Lookup(addresses[i%names])
 		}
+	})
+}
+
+// A range nothing was saved for begins at the place the store draws, not at its first
+// address: after a table that was lost (a cache in memory, a cache file that was replaced)
+// clients still hold addresses of before, and they must not meet other domains under them.
+// A range that has a saved position goes on from it.
+func TestEmptyRangeStartsAnywhere(t *testing.T) {
+	t.Parallel()
+	start := func(t *testing.T, storage *fakeStorage, offset uint32, inet4Range string) *TableStore {
+		store := NewTableStore(context.Background(), logger.NOP(), netip.MustParsePrefix(inet4Range), netip.MustParsePrefix("fc00::/18"))
+		store.manual = true
+		store.startOffset = func(uint32) uint32 { return offset }
+		if storage != nil {
+			store.testStorage = storage
+		}
+		require.NoError(t, store.Start())
+		return store
+	}
+	create6 := func(t *testing.T, store *TableStore, domain string) netip.Addr {
+		created, err := store.Create(domain, true)
+		require.NoError(t, err)
+		return created
+	}
+	t.Run("without a storage", func(t *testing.T) {
+		t.Parallel()
+		store := start(t, nil, 1000, "198.18.0.0/15")
+		// the offsets begin at .2: 2 + 1000 = 3*256 + 234
+		require.Equal(t, address("198.18.3.234"), mustCreate(t, store, "a.test"))
+		require.Equal(t, address("198.18.3.235"), mustCreate(t, store, "b.test"))
+		require.Equal(t, address("fc00::3ea"), create6(t, store, "a.test"))
+	})
+	t.Run("a storage with nothing in it, then the saved position", func(t *testing.T) {
+		t.Parallel()
+		storage := newFakeStorage()
+		store := start(t, storage, 1000, "198.18.0.0/15")
+		first := mustCreate(t, store, "a.test")
+		require.Equal(t, address("198.18.3.234"), first)
+		require.NoError(t, store.Close())
+		// the next start would draw another place: it has a position and takes that
+		store = start(t, storage, 5, "198.18.0.0/15")
+		require.Equal(t, first, mustCreate(t, store, "a.test"))
+		require.Equal(t, address("198.18.3.235"), mustCreate(t, store, "b.test"))
+	})
+	t.Run("after a kill the saved reserve is passed over, not a new place drawn", func(t *testing.T) {
+		t.Parallel()
+		storage := newFakeStorage()
+		store := start(t, storage, 1000, "198.18.0.0/15")
+		first := mustCreate(t, store, "a.test")
+		store = start(t, storage.crash(), 5, "198.18.0.0/15")
+		next := mustCreate(t, store, "b.test")
+		require.NotEqual(t, first, next)
+		offset, inRange := store.pool4.offset(next)
+		require.True(t, inRange)
+		require.Greater(t, offset, uint32(1002), "it goes on after the place of before: %s", next)
+	})
+	t.Run("the saved range is another one", func(t *testing.T) {
+		t.Parallel()
+		storage := newFakeStorage()
+		store := start(t, storage, 1000, "198.18.0.0/15")
+		mustCreate(t, store, "a.test")
+		require.NoError(t, store.Close())
+		store = start(t, storage, 7, "10.64.0.0/16")
+		require.Equal(t, address("10.64.0.9"), mustCreate(t, store, "a.test"))
+	})
+	t.Run("the last address, then the ring goes round", func(t *testing.T) {
+		t.Parallel()
+		// a /28 gives out .2 to .14: 13 addresses
+		store := start(t, nil, 12, "198.18.0.0/28")
+		require.Equal(t, address("198.18.0.14"), mustCreate(t, store, "a.test"))
+		require.Equal(t, address("198.18.0.2"), mustCreate(t, store, "b.test"))
+	})
+	t.Run("the place the store draws by itself is one of the range", func(t *testing.T) {
+		t.Parallel()
+		seen := make(map[netip.Addr]bool)
+		for range 64 {
+			store := NewTableStore(context.Background(), logger.NOP(), netip.MustParsePrefix("198.18.0.0/28"), netip.Prefix{})
+			store.manual = true
+			require.NoError(t, store.Start())
+			first := mustCreate(t, store, "a.test")
+			offset, inRange := store.pool4.offset(first)
+			require.True(t, inRange)
+			require.GreaterOrEqual(t, offset, uint32(2))
+			require.LessOrEqual(t, offset, uint32(14))
+			seen[first] = true
+		}
+		// 13 places: one and the same 64 times in a row is 13^-63
+		require.Greater(t, len(seen), 1, "every start began at the same address")
 	})
 }

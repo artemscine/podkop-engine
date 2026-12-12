@@ -56,7 +56,7 @@ func TestSwitchProbeWaitedFor(t *testing.T) {
 			group.loss.link = link
 			setResult(group, "b", 20)
 			for range 3 {
-				group.performUpdateCheck()
+				settle(t, group)
 				tcp, _ := selectedTags(group)
 				require.Equal(t, "a", tcp, "the probe of b runs")
 				require.True(t, group.switchProbeRuns("b"))
@@ -70,8 +70,8 @@ func TestSwitchProbeWaitedFor(t *testing.T) {
 	}
 }
 
-// The selections that wait for the probe make no download test of their own: the one that began it
-// made one, and the one after it makes the one before the switch.
+// The download test before a switch is made once for a test result of the member: the selections
+// that wait for the probe make none of their own, nor does the one after it, which switches.
 func TestSwitchProbeOneDownloadTest(t *testing.T) {
 	var downloads atomic.Int32
 	download := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,7 +86,7 @@ func TestSwitchProbeOneDownloadTest(t *testing.T) {
 	group.loss.link, group.downloadLink = link, download.URL
 	setResult(group, "b", 20)
 	for range 4 {
-		group.performUpdateCheck()
+		settle(t, group)
 	}
 	require.Eventually(t, func() bool { return requests.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
 	tcp, _ := selectedTags(group)
@@ -94,7 +94,8 @@ func TestSwitchProbeOneDownloadTest(t *testing.T) {
 	require.Equal(t, int32(1), downloads.Load())
 	release()
 	waitChoice(t, group, "b")
-	require.Equal(t, int32(2), downloads.Load())
+	waitSettled(t, group)
+	require.Equal(t, int32(1), downloads.Load())
 }
 
 // The member in use that goes down while the probe runs is left at once.
@@ -104,10 +105,10 @@ func TestSwitchProbeMemberInUseDown(t *testing.T) {
 	_, group := newModeGroup(t, modeLoss, members(a, b), map[string]uint16{"a": 100, "b": 300}, nil)
 	group.loss.link = link
 	setResult(group, "b", 20)
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Eventually(t, func() bool { return requests.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
 	setResult(group, "a", 0)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, _ := selectedTags(group)
 	require.Equal(t, "b", tcp)
 }
@@ -125,10 +126,10 @@ func TestSwitchProbeStuck(t *testing.T) {
 		if rest {
 			stuck = stuck.Add(-group.lossRest())
 		}
-		group.switchProbes.Store("b", stuck)
-		group.switchProbed.Store("b", stuck)
+		group.state("b").switchProbe.store(stuck)
+		group.state("b").switchProbed.store(stuck)
 		setResult(group, "b", 20)
-		group.performUpdateCheck()
+		settle(t, group)
 		return group, requests, stuck
 	}
 	// within the rest: the switch goes without another probe
@@ -144,7 +145,7 @@ func TestSwitchProbeStuck(t *testing.T) {
 	waitChoice(t, group, "b")
 	require.Equal(t, int32(1), requests.Load())
 	// the end of the stuck one is not the end of a later one
-	group.switchProbes.Store("b", time.Now())
-	group.switchProbes.CompareAndDelete("b", stuck)
+	group.state("b").switchProbe.store(time.Now())
+	group.state("b").switchProbe.end(stuck)
 	require.True(t, group.switchProbeRuns("b"))
 }

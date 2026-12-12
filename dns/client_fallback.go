@@ -164,7 +164,7 @@ func exchangeWithFallback(ctx context.Context, baseCtx context.Context, logger l
 	startAt := time.Now()
 	primaryCtx, cancel := ctx, context.CancelFunc(func() {})
 	if usable {
-		primaryCtx, cancel = context.WithTimeout(ctx, fallbackPrimaryTimeout)
+		primaryCtx, cancel = context.WithTimeout(ctx, primaryTimeoutWithin(ctx))
 	}
 	response, err := transport.Exchange(primaryCtx, message)
 	cancel()
@@ -194,6 +194,26 @@ func exchangeWithFallback(ctx context.Context, baseCtx context.Context, logger l
 		state.failure(ctx, logger, tag, startAt, err)
 	}
 	return alternative, nil
+}
+
+// primaryTimeoutWithin is how long the server has before the provider is asked. A query
+// whose caller gives it no more than fallbackPrimaryTimeout would spend all of it on the
+// server: the deadline of the caller ended the server's turn, the provider was not asked,
+// and no failure was counted, so a server that drops queries was never set aside for such
+// callers. They are the lookups of the names of DNS servers (a DoH or DoT server given by
+// name resolves it through its domain_resolver inside its own turn, or inside an attempt
+// of its group): behind an uplink that drops port 53 to the bootstrap server such a server
+// never got its address, though the provider would have given it. Such a query is split in
+// two: half of what the caller gives for the server, the rest for the provider.
+func primaryTimeoutWithin(ctx context.Context) time.Duration {
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		return fallbackPrimaryTimeout
+	}
+	if remaining := time.Until(deadline); remaining <= fallbackPrimaryTimeout {
+		return max(remaining/2, 0)
+	}
+	return fallbackPrimaryTimeout
 }
 
 func probeServer(ctx context.Context, logger logger.ContextLogger, transport adapter.DNSTransport, state *fallbackServer, message *mDNS.Msg) {

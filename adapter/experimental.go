@@ -21,6 +21,29 @@ type V2RayServer interface {
 	StatsService() ConnectionTracker
 }
 
+// CacheFileStartError is a cache file that tells why it could not be opened at the start
+// where it is kept, at its path or in the temporary directory (CacheFileMoved)
+// (podkop-engine): the box runs without it, and it keeps nothing. nil when it was opened.
+type CacheFileStartError interface {
+	StartError() error
+}
+
+// CacheFileUnopened tells whether the cache file of a box is there and could not be opened:
+// who would read it or save to it then does without, and says nothing for each time.
+func CacheFileUnopened(cacheFile CacheFile) bool {
+	unopened, tells := cacheFile.(CacheFileStartError)
+	return tells && unopened.StartError() != nil
+}
+
+// CacheFileMoved is a cache file that tells where it keeps what it saves when that is not
+// its configured path (podkop-engine): the file in the temporary directory it moved to,
+// because the configured file could not be opened at the start or refused a write during
+// the run, or because it moved there before this box started (reason). It stays there for
+// as long as that directory keeps the file. "" and nil while it is at the configured path.
+type CacheFileMoved interface {
+	Moved() (path string, reason error)
+}
+
 type CacheFile interface {
 	LifecycleService
 
@@ -189,4 +212,15 @@ type URLTestGroup interface {
 	OutboundGroup
 	URLTest(ctx context.Context) (map[string]uint16, error)
 	PerformUpdateCheck()
+}
+
+// OutboundChooser is a group that chooses the outbound of each connection itself
+// (podkop-engine): its choice for one connection may be another than Selected tells, the
+// member of a balance the source of the connection falls on, or another member while the
+// test of the selected one is pending. The router asks for the choice when it routes a
+// connection, puts it in the chain it records, and dials through the group with the context
+// it got back: the group then dials the outbound it chose, so that the records name the
+// outbound the connection went through. nil when the group has no outbound for the network.
+type OutboundChooser interface {
+	ChooseOutbound(ctx context.Context, network string) (context.Context, Outbound)
 }

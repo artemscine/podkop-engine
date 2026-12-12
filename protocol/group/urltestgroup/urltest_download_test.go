@@ -31,7 +31,8 @@ import (
 
 // downloadServer answers the URL test at once and the download test as its mode says:
 // "full" (the whole size), "short" (a 1000-byte body), "stall" (16 KB, then nothing, as a
-// frozen connection) or "close" (16 KB, then the connection is closed).
+// frozen connection), "close" (16 KB, then the connection is closed) or "slow" (the head of
+// the test at once, the rest 2.3 s later: 19 KB/s, a throttled connection).
 type downloadServer struct {
 	*httptest.Server
 	mode atomic.Value
@@ -68,6 +69,16 @@ func newDownloadServer(t *testing.T, mode string) *downloadServer {
 			w.Write(make([]byte, 16384))
 			w.(http.Flusher).Flush()
 			panic(http.ErrAbortHandler)
+		case "slow":
+			w.Header().Set("Content-Length", strconv.Itoa(urltest.DownloadTestSize))
+			w.Write(make([]byte, urltest.DownloadTestHead))
+			w.(http.Flusher).Flush()
+			select {
+			case <-time.After(2300 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.Write(make([]byte, urltest.DownloadTestSize-urltest.DownloadTestHead))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -81,6 +92,30 @@ func dialTo(server *downloadServer) func(context.Context, string, M.Socksaddr) (
 	return func(ctx context.Context, network string, _ M.Socksaddr) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 	}
+}
+
+// settle selects, and waits until what the selection started is over: the download tests
+// run on their own and each asks for a selection when it is done.
+func settle(t *testing.T, group *URLTestGroup) {
+	t.Helper()
+	group.performUpdateCheck()
+	waitSettled(t, group)
+}
+
+// waitSettled waits until no download test of the group runs and no selection is due or
+// being made.
+func waitSettled(t *testing.T, group *URLTestGroup) {
+	t.Helper()
+	settled := func() bool {
+		return group.downloadsStarted.Load() == group.downloadsEnded.Load() && !group.updatePending.Load()
+	}
+	require.Eventually(t, func() bool {
+		if !settled() || !group.updateAccess.TryLock() {
+			return false
+		}
+		group.updateAccess.Unlock()
+		return settled()
+	}, 10*time.Second, 2*time.Millisecond, "the selection of the group did not settle")
 }
 
 func shortDownloadTimeout(t *testing.T) {
@@ -107,35 +142,48 @@ func TestURLTestDownloadCheckPassesOverFrozenMember(t *testing.T) {
 	c := newTestMember(C.TypeVLESS, "c", dialTo(full))
 	urlTest, group := newTestURLTest(t, full.URL, a, b, c)
 	group.downloadLink = full.URL
+	// the rounds a member that stopped again rests for are counted in intervals
+	group.interval = 2 * time.Second
 
 	aDead.Store(true)
 	_, err := urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
 	require.Error(t, err)
 	waitSelected(t, group, "c")
+	waitSettled(t, group)
 	require.Equal(t, "c", group.selectedOutboundUDP.Load().Tag())
 	require.Equal(t, int32(1), frozen.gets.Load())
 	require.Equal(t, int32(1), full.gets.Load())
 	require.NotNil(t, group.history.LoadURLTestHistory("b"), "the frozen member lost its test result")
-	_, isFrozen := group.frozen.Load()["b"]
+	_, isFrozen := group.frozenAt("b")
 	require.True(t, isFrozen)
 
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, int32(1), frozen.gets.Load(), "tested again without a new test result")
 	require.Equal(t, "c", group.selectedOutboundTCP.Load().Tag())
 
 	// the next periodic result: b is tried once more, fails again, c stays
 	group.history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 110})
-	group.performUpdateCheck()
+	secondTest := time.Now()
+	settle(t, group)
 	require.Equal(t, int32(2), frozen.gets.Load())
 	require.Equal(t, "c", group.selectedOutboundTCP.Load().Tag())
 
-	// b recovers: the result after that lets it back, and it is the faster one
+	// it stopped twice in a row: the result of the next round does not bring a test of it,
+	// the one after does
 	frozen.mode.Store("full")
 	group.history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 110})
-	group.performUpdateCheck()
+	settle(t, group)
+	require.Equal(t, int32(2), frozen.gets.Load(), "tested at the round after its second stop in a row")
+	require.Equal(t, "c", group.selectedOutboundTCP.Load().Tag())
+
+	// b has recovered: the result after its rest (one round) lets it back, and it is the
+	// faster one
+	time.Sleep(time.Until(secondTest.Add(group.interval + 100*time.Millisecond)))
+	group.history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 110})
+	settle(t, group)
 	require.Equal(t, int32(3), frozen.gets.Load())
 	require.Equal(t, "b", group.selectedOutboundTCP.Load().Tag())
-	_, isFrozen = group.frozen.Load()["b"]
+	_, isFrozen = group.frozenAt("b")
 	require.False(t, isFrozen)
 }
 
@@ -151,8 +199,12 @@ func TestURLTestDownloadCheckFrozenBeatsDead(t *testing.T) {
 
 	_, err := urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
 	require.Error(t, err)
+	// taken at once, the member in use being down; its download test, which stops, leaves
+	// it the choice: there is no other
 	waitSelected(t, group, "b")
+	waitSettled(t, group)
 	require.Equal(t, int32(1), frozen.gets.Load())
+	require.Equal(t, "b", group.selectedOutboundTCP.Load().Tag())
 }
 
 // A connection closed after 16 KB fails the test as a stall does, and at once.
@@ -168,6 +220,7 @@ func TestURLTestDownloadCheckClosedEarly(t *testing.T) {
 	start := time.Now()
 	_, _ = urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
 	waitSelected(t, group, "c")
+	waitSettled(t, group)
 	require.Less(t, time.Since(start), 2*time.Second)
 }
 
@@ -186,14 +239,14 @@ func TestURLTestDownloadCheckFrozenLastResortRetested(t *testing.T) {
 	// b loses its result (a failed test on a lossy link); a fails the download test and is
 	// taken as the last resort
 	group.history.DeleteURLTestHistory("b")
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, "a", group.selectedOutboundTCP.Load().Tag())
 	require.Equal(t, int32(1), frozen.gets.Load())
 
 	// the next round: both have results again, b within the tolerance of a
 	group.history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
 	group.history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 30})
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, int32(2), frozen.gets.Load(), "the frozen member in use was not tested again")
 	require.Equal(t, int32(1), full.gets.Load())
 	require.Equal(t, "b", group.selectedOutboundTCP.Load().Tag())
@@ -212,8 +265,9 @@ func TestURLTestDownloadCheckInconclusive(t *testing.T) {
 
 			_, _ = urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
 			waitSelected(t, group, "b")
+			waitSettled(t, group)
 			require.Equal(t, int32(1), server.gets.Load())
-			require.Empty(t, group.frozen.Load())
+			require.Empty(t, frozenTags(group))
 		})
 	}
 }
@@ -235,6 +289,7 @@ func TestURLTestRequestUpdateCheckCoalesces(t *testing.T) {
 	require.LessOrEqual(t, runtime.NumGoroutine()-before, 2, "selections piled up")
 	group.updateAccess.Unlock()
 	waitSelected(t, group, "b")
+	waitSettled(t, group)
 }
 
 // The Clash API's update check and round return without waiting for the selection.
@@ -332,8 +387,9 @@ func TestURLTestDownloadCheckShortBodyPasses(t *testing.T) {
 
 	_, _ = urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
 	waitSelected(t, group, "b")
+	waitSettled(t, group)
 	require.Equal(t, int32(1), short.gets.Load())
-	require.Empty(t, group.frozen.Load())
+	require.Empty(t, frozenTags(group))
 }
 
 // Without a test URL the group switches as before, downloading nothing.
@@ -346,6 +402,7 @@ func TestURLTestDownloadCheckOff(t *testing.T) {
 
 	_, _ = urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
 	waitSelected(t, group, "b")
+	waitSettled(t, group)
 	require.Equal(t, int32(0), frozen.gets.Load())
 }
 
@@ -485,4 +542,70 @@ func TestURLTestDownloadURLEnvironmentUnusable(t *testing.T) {
 			require.Equal(t, int32(0), working.gets.Load())
 		})
 	}
+}
+
+// a dies; b, the next by delay, downloads the whole test but throttled: the group passes it
+// over for c, which is not. When c dies too, b is what there is: it carries connections,
+// and is taken.
+func TestURLTestDownloadCheckPassesOverThrottledMember(t *testing.T) {
+	full := newDownloadServer(t, "full")
+	slow := newDownloadServer(t, "slow")
+	var aDead, cDead atomic.Bool
+	dying := func(dead *atomic.Bool) func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		return func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+			if dead.Load() {
+				return nil, syscall.ECONNREFUSED
+			}
+			return dialTo(full)(ctx, network, destination)
+		}
+	}
+	a := newTestMember(C.TypeVLESS, "a", dying(&aDead))
+	b := newTestMember(C.TypeVLESS, "b", dialTo(slow))
+	c := newTestMember(C.TypeVLESS, "c", dying(&cDead))
+	urlTest, group := newTestURLTest(t, full.URL, a, b, c)
+	group.downloadLink = full.URL
+
+	aDead.Store(true)
+	_, err := urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
+	require.Error(t, err)
+	// b is taken while its test runs (a is down), for the 2.3 s its download takes
+	waitSelectedWithin(t, group, "c", 10*time.Second)
+	waitSettled(t, group)
+	require.Equal(t, int32(1), slow.gets.Load())
+	result, tested := group.history.LoadDownloadResult("b")
+	require.True(t, tested)
+	require.True(t, result.Slow(), "the tail at %.0f bytes a second", result.Rate())
+	require.False(t, result.Stopped)
+	_, isHeld := group.frozenAt("b")
+	require.True(t, isHeld)
+	require.True(t, group.state("b").frozenSlow.Load())
+	require.NotNil(t, group.history.LoadURLTestHistory("b"))
+
+	settle(t, group)
+	require.Equal(t, int32(1), slow.gets.Load(), "tested again without a new test result")
+
+	cDead.Store(true)
+	_, err = urlTest.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("1.2.3.4:443"))
+	require.Error(t, err)
+	waitSelected(t, group, "b")
+	waitSettled(t, group)
+	require.Equal(t, int32(1), slow.gets.Load(), "it was tested, and is taken as it is")
+}
+
+// A group whose only outbound is throttled stays on it: its fallback is for a group none
+// of whose outbounds carries connections.
+func TestURLTestThrottledOutboundIsNoReasonToFallBack(t *testing.T) {
+	full := newDownloadServer(t, "full")
+	slow := newDownloadServer(t, "slow")
+	a := newTestMember(C.TypeVLESS, "a", dialTo(slow))
+	fallback := newTestMember(C.TypeVLESS, "f", dialTo(full))
+	_, group := newTestFallbackGroup(t, full.URL, full.URL, members(a), members(fallback), map[string]uint16{"a": 20, "f": 100})
+	waitSettled(t, group)
+	// the outbound in use is tested on a suspicion; here its test is asked for outright
+	group.startDownloadTest("a", a, func() bool { return false })
+	require.Eventually(t, func() bool { return group.state("a").frozenSlow.Load() }, 10*time.Second, 10*time.Millisecond)
+	settle(t, group)
+	tcp, _ := selectedTags(group)
+	require.Equal(t, "a", tcp)
+	require.Zero(t, fallback.dials.Load())
 }

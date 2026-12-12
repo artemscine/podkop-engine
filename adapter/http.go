@@ -57,6 +57,22 @@ type HTTPDownloader interface {
 	Hold() HTTPTransport
 }
 
+// HTTPDownloadFinal is the error of a try that is the answer of the server of the file
+// itself: the file is not there. The way that brought it worked, and another way would
+// bring the same answer: Download returns the error without trying the ways that are left
+// and without holding it against the way.
+type HTTPDownloadFinal struct {
+	Err error
+}
+
+func (e *HTTPDownloadFinal) Error() string {
+	return e.Err.Error()
+}
+
+func (e *HTTPDownloadFinal) Unwrap() error {
+	return e.Err
+}
+
 // HTTPDownloadTry downloads through one way of a downloader with its client. progress is called
 // when the headers came (0) and with the size of each part of the body that comes.
 type HTTPDownloadTry func(ctx context.Context, way string, client *http.Client, progress func(bytes int)) (any, error)

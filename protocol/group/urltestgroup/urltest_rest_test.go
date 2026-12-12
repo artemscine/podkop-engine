@@ -80,7 +80,7 @@ func newRestStand(t *testing.T) *restStand {
 	require.NoError(t, err)
 	s.urlTest.mode, s.urlTest.loss = s.group.mode, s.group.loss
 	s.group.balance.Store(newBalancer())
-	s.group.performUpdateCheck()
+	settle(t, s.group)
 	return s
 }
 
@@ -136,13 +136,7 @@ func (l *restLog) count(text string) int {
 // checked waits for the download tests that run.
 func (s *restStand) checked(t *testing.T) {
 	t.Helper()
-	require.Eventually(t, func() bool {
-		if s.group.updatePending.Load() || !s.group.updateAccess.TryLock() {
-			return false
-		}
-		s.group.updateAccess.Unlock()
-		return true
-	}, 20*time.Second, 5*time.Millisecond)
+	waitSettled(t, s.group)
 }
 
 // Not in use, the balance rests: the delays change the best three at every selection, and nothing is
@@ -153,7 +147,7 @@ func TestBalanceRests(t *testing.T) {
 		for i, tag := range []string{"a", "b", "c", "d", "e"} {
 			setResult(s.group, tag, uint16(100+10*((i+round)%5)))
 		}
-		s.group.performUpdateCheck()
+		settle(t, s.group)
 		require.Nil(t, s.urlTest.Balance())
 		require.Equal(t, "a", s.urlTest.Now())
 	}
@@ -187,7 +181,7 @@ func TestBalanceFirstConnection(t *testing.T) {
 	require.Equal(t, []string{"a", "b", "c"}, s.balance())
 	require.ElementsMatch(t, []string{"a", "b", "c"}, outboundReferences(t, s.urlTest))
 	// and once: a selection tests no member again
-	s.group.performUpdateCheck()
+	settle(t, s.group)
 	require.Equal(t, map[string]int{"a": 1, "b": 1, "c": 1}, s.tested())
 }
 
@@ -202,7 +196,7 @@ func TestBalanceFirstConnectionsAtOnce(t *testing.T) {
 		waits.Go(func() {
 			<-start
 			for range 20 {
-				s.group.performUpdateCheck()
+				settle(t, s.group)
 			}
 		})
 		for i := range 8 {
@@ -246,7 +240,7 @@ func TestBalanceInUseNowAndThen(t *testing.T) {
 		s.group.idleForTest()
 		require.Nil(t, s.urlTest.Balance())
 		require.Equal(t, []string{"a"}, outboundReferences(t, s.urlTest))
-		s.group.performUpdateCheck()
+		settle(t, s.group)
 		require.Nil(t, s.urlTest.Balance())
 		require.Empty(t, s.group.balance.Load().tcp)
 		s.connect(t, "10.9.0.1")
@@ -258,10 +252,10 @@ func TestBalanceInUseNowAndThen(t *testing.T) {
 
 	// in use, d takes the place of c and gives it back
 	setResult(s.group, "d", 105)
-	s.group.performUpdateCheck()
+	settle(t, s.group)
 	require.Equal(t, []string{"a", "d", "b"}, s.balance())
 	setResult(s.group, "d", 130)
-	s.group.performUpdateCheck()
+	settle(t, s.group)
 	require.Equal(t, []string{"a", "b", "c"}, s.balance())
 	tested["d"] = 1
 	require.Equal(t, tested, s.tested())
@@ -270,7 +264,7 @@ func TestBalanceInUseNowAndThen(t *testing.T) {
 	for _, tag := range []string{"b", "c"} {
 		s.group.history.StoreDownloadResult(tag, urltest.DownloadResult{At: time.Now().Add(-s.group.loss.interval - time.Second), Received: urltest.DownloadTestSize})
 	}
-	s.group.performUpdateCheck()
+	settle(t, s.group)
 	require.Equal(t, tested, s.tested(), "they are in the balance")
 	s.group.idleForTest()
 	s.connect(t, "10.9.0.1")
@@ -306,7 +300,7 @@ func TestBalanceFirstConnectionFrozen(t *testing.T) {
 	s.group.history.StoreDownloadResult("c", urltest.DownloadResult{At: time.Now(), Received: urltest.DownloadTestSize})
 	s.stops["b"] = false
 	setResult(s.group, "b", 110)
-	s.group.performUpdateCheck()
+	settle(t, s.group)
 	require.Equal(t, 2, s.tested()["b"])
 	require.Equal(t, []string{"a", "b", "c"}, s.balance())
 }
@@ -324,7 +318,7 @@ func TestBalanceBeforeRound(t *testing.T) {
 	require.NotNil(t, s.urlTest.Balance())
 	require.Empty(t, s.balance(), "in use, and nothing in it")
 	s.group.roundDone.Store(true)
-	s.group.performUpdateCheck()
+	settle(t, s.group)
 	require.Equal(t, []string{"a", "b", "c"}, s.balance())
 	s.connect(t, "10.11.0.1")
 }
@@ -362,17 +356,24 @@ func TestBalanceRestTakeOver(t *testing.T) {
 	old.hold["b"] = gate
 	old.connect(t, "10.13.0.1")
 	require.Eventually(t, func() bool { return old.tested()["b"] == 1 }, 10*time.Second, 5*time.Millisecond)
+	// the tests of a and c are done, the one of b waits
+	require.Eventually(t, func() bool {
+		balance := old.group.balance.Load()
+		balance.access.Lock()
+		defer balance.access.Unlock()
+		return len(balance.unchecked) == 1
+	}, 10*time.Second, 5*time.Millisecond)
 	swap()
 	require.True(t, next.group.inUse())
 	require.Equal(t, []string{"a", "b"}, next.balance())
 	balance := next.group.balance.Load()
-	require.Len(t, balance.unchecked, 2)
+	require.Len(t, balance.unchecked, 1)
 	require.Contains(t, balance.devices, "10.13.0.1")
 	close(gate)
 	old.checked(t)
 	require.Same(t, balance, next.group.balance.Load())
-	require.Len(t, balance.unchecked, 2, "the old group's tests are not the new one's")
-	next.group.performUpdateCheck()
+	require.Len(t, balance.unchecked, 1, "the old group's tests are not the new one's")
+	settle(t, next.group)
 	require.Empty(t, balance.unchecked)
 	require.Equal(t, []string{"a", "b", "d"}, next.balance())
 

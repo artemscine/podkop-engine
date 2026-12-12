@@ -459,7 +459,7 @@ func TestURLTestUnansweredKeptWhenAllDown(t *testing.T) {
 	_, done := readAll(dialAndWrite(t, urlTest, "example.com:443"))
 	group.history.DeleteURLTestHistory("member")
 	group.history.DeleteURLTestHistory("spare")
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, "member", group.selectedOutboundTCP.Load().Tag())
 	select {
 	case err := <-done:

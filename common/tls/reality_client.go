@@ -75,11 +75,13 @@ const (
 )
 
 // realityFallbackRequestWait bounds the request a client that failed the verification sends
-// to the target, as a browser would, before the error returns: the fingerprint fallback tries
-// its next candidate only after it. The common targets of REALITY answer their whole first page
-// within 1.34 s of the handshake from a datacenter, and www.microsoft.com did not answer at all
-// (lab/runs/2026-11-28-reality-fallback); without a bound such a target holds every candidate
-// for the whole handshake timeout.
+// to the target, as a browser would. Since sing-box 1.14.7 the request runs in the background
+// and owns the connection, so the error returns at once and the fingerprint fallback tries its
+// next candidate without waiting; upstream bounds the request by the handshake timeout, here
+// it has this long. The common targets of REALITY answer their whole first page within 1.34 s
+// of the handshake from a datacenter, and www.microsoft.com did not answer at all
+// (lab/runs/2026-11-28-reality-fallback); with the handshake timeout such a target would hold
+// a connection of every failed attempt for 15 s.
 const realityFallbackRequestWait = 2 * time.Second
 
 // realityStrangerError is the failure of a handshake with a fingerprint without the
@@ -313,7 +315,7 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	if err != nil {
 		return nil, err
 	}
-	uConn, err := newUClient(conn, uConfig, e.uClient.id)
+	uConn, err := newUClient(conn, uConfig, e.uClient.id, e.uClient.chachaFirstReality)
 	if err != nil {
 		return nil, err
 	}
@@ -406,11 +408,10 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	}
 
 	if !verifier.verified {
-		// the request a browser would make goes out before the error returns (the caller closes
-		// the connection then), within realityFallbackRequestWait (podkop-engine)
-		fallbackCtx, cancel := context.WithTimeout(ctx, realityFallbackRequestWait)
-		realityClientFallback(fallbackCtx, uConn, e.uClient.ServerName(), e.uClient.id)
-		cancel()
+		// the request a browser would make runs in the background and closes the connection
+		// (upstream 1.14.7): the dialer of this package leaves the connection to it. Within
+		// realityFallbackRequestWait, not the handshake timeout (podkop-engine)
+		go realityClientFallback(e.ctx, realityFallbackRequestWait, uConn, e.uClient.ServerName(), e.uClient.id)
 		return nil, e.verificationFailed(nil)
 	}
 
@@ -418,13 +419,20 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	return &realityClientConnWrapper{uConn}, nil
 }
 
-func realityClientFallback(ctx context.Context, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
+func realityClientFallback(ctx context.Context, timeout time.Duration, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	defer uConn.Close()
-	client := &http.Client{
-		Transport: &http2.Transport{
-			DialTLSContext: func(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
-				return uConn, nil
-			},
+	stop := context.AfterFunc(ctx, func() {
+		uConn.Close()
+	})
+	defer stop()
+	transport := &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
+			return uConn, nil
 		},
 	}
 	serverAddress := M.ParseSocksaddrHostPort(serverName, 0)
@@ -438,7 +446,7 @@ func realityClientFallback(ctx context.Context, uConn net.Conn, serverName strin
 	}
 	request.Header.Set("User-Agent", fingerprint.Client)
 	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", mRand.Intn(32)+30)})
-	response, err := client.Do(request)
+	response, err := transport.RoundTrip(request)
 	if err != nil {
 		return
 	}

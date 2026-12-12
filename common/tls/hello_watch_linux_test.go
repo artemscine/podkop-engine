@@ -220,7 +220,7 @@ func cipherSuitesLength(t *testing.T, fingerprint string) uint16 {
 	t.Helper()
 	id, err := uTLSClientHelloID(fingerprint)
 	require.NoError(t, err)
-	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, id)
+	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, id, false)
 	require.NoError(t, err)
 	require.NoError(t, uConn.BuildHandshakeState())
 	// the handshake header, the version, the random, the session ID with its length
@@ -333,4 +333,91 @@ func echoPing(t *testing.T, conn net.Conn) {
 	_, err = io.ReadFull(conn, answer)
 	require.NoError(t, err)
 	require.Equal(t, "ping", string(answer))
+}
+
+// dropFirstConnections adds an nftables rule that drops the ClientHello of the first so
+// many connections to port, by their source ports, and lets the later ones through: the
+// source port of a connection is added to a set of that size, and a rule whose set is full
+// does not match.
+func dropFirstConnections(t *testing.T, port int, connections int) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("needs root and nft")
+	}
+	table := fmt.Sprintf("hellofirst%d", port)
+	// a TLS handshake record from the client: its ClientHello
+	script := fmt.Sprintf("add table inet %s\nadd set inet %s first { type inet_service; size %d; }\nadd chain inet %s input { type filter hook input priority 0; }\nadd rule inet %s input tcp dport %d @ih,0,8 == 0x16 add @first { tcp sport } counter drop\n",
+		table, table, connections, table, table, port)
+	command := exec.Command("nft", "-f", "-")
+	command.Stdin = strings.NewReader(script)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Skip("nft: ", err, ": ", string(output))
+	}
+	t.Cleanup(func() {
+		exec.Command("nft", "delete", "table", "inet", table).Run()
+	})
+}
+
+// While the search for a ClientHello rests, a ClientHello the path drops is still seen
+// within about a second, and sent once more over a new connection: the dial gets through.
+// Before, the ClientHello was not watched during a rest, and such a dial waited for the
+// handshake timeout, 15 s, and failed. When the second one is dropped too, the dial fails
+// then, not after the timeout.
+func TestIntegrationHelloWatchedWhileTheFallbackRests(t *testing.T) {
+	setFallback(t, true)
+	quietLog(t)
+	certificate := testCertificate(t)
+	for _, testCase := range []struct {
+		name    string
+		dropped int
+		through bool
+	}{
+		{"one ClientHello dropped", 1, true},
+		{"two dropped", 2, false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			address := listenLocal(t, echoTLS(certificate))
+			logger, _ := newWarnLogger(t)
+			config, err := NewClient(context.Background(), logger, "127.0.0.1", integrationOptions("chrome"))
+			require.NoError(t, err)
+			dialer := NewDialer(wrappingDialer{}, config)
+			destination := M.SocksaddrFromNet(address)
+			// a first dial gets through: the path is known
+			conn, err := dialer.DialTLSContext(context.Background(), destination)
+			require.NoError(t, err)
+			echoPing(t, conn)
+			conn.Close()
+			// the search rests, as after a ClientHello that was answered after it was not
+			fallback := config.(*UTLSClientConfig).fallback
+			fallback.access.Lock()
+			require.Len(t, fallback.paths, 1)
+			path := fallback.paths[0]
+			position := path.position
+			fallback.rests(path, time.Now(), utlsFallbackRest)
+			restUntil := path.restUntil
+			fallback.access.Unlock()
+
+			dropFirstConnections(t, address.Port, testCase.dropped)
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			start := time.Now()
+			conn, err = dialer.DialTLSContext(ctx, destination)
+			took := time.Since(start)
+			t.Logf("the dial took %d ms", took.Milliseconds())
+			require.Less(t, took, 11*time.Second, "the dial waited for its timeout")
+			if testCase.through {
+				require.NoError(t, err)
+				echoPing(t, conn)
+				conn.Close()
+			} else {
+				require.ErrorContains(t, err, "ClientHello unanswered")
+			}
+			// the rest goes on, with the ClientHello it rests on
+			fallback.access.Lock()
+			require.Equal(t, restUntil, path.restUntil)
+			require.Equal(t, position, path.position)
+			fallback.access.Unlock()
+		})
+	}
 }

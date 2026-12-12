@@ -2,6 +2,7 @@ package urltestgroup
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/protocol/group"
 	"hash/fnv"
 	"slices"
 	"strings"
@@ -10,7 +11,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
-	basegroup "github.com/sagernet/sing-box/protocol/group"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -77,14 +77,24 @@ func newBalancer() *balancer {
 }
 
 // balanceMembers chooses the members of the balance for the network, passing over those of
-// skip.
+// skip, and for UDP those whose UDP does not get through (urltest_udp.go) while another
+// member's does.
 func (g *URLTestGroup) balanceMembers(network string, view lossView, skip map[string]bool) []adapter.Outbound {
+	if network == N.NetworkUDP && len(g.udpServers) > 0 {
+		if members := g.balanceMembersOf(network, view, skip, true); len(members) > 0 {
+			return members
+		}
+	}
+	return g.balanceMembersOf(network, view, skip, false)
+}
+
+func (g *URLTestGroup) balanceMembersOf(network string, view lossView, skip map[string]bool, udpTested bool) []adapter.Outbound {
 	ranked, delays := g.rankedOutbounds(network, view)
 	var members []adapter.Outbound
 	best := -1
 	for i, member := range ranked {
-		tag := basegroup.RealTag(member, network)
-		if skip[tag] {
+		tag := group.RealTag(member, network)
+		if skip[tag] || udpTested && g.udpDown(tag) {
 			continue
 		}
 		if loss, known := view[tag]; known && loss.excess > g.loss.threshold {
@@ -106,9 +116,11 @@ func (g *URLTestGroup) balanceMembers(network string, view lossView, skip map[st
 
 // updateBalance chooses the members of the balance anew, after a selection (under
 // updateAccess). A member that was not in the balance passes the download test before it
-// comes in: a server frozen after 16 KB would hang the large downloads of its devices. One that
-// passed it within the loss_interval is not tested again. A group that is not in use has no
-// balance (urltest_rest.go).
+// comes in: a server frozen after 16 KB would hang the large downloads of its devices. The
+// test runs on its own, as the one before a switch (startDownloadTest): the member is left
+// out meanwhile, and the selection its test asks for puts it in. One that was tested within
+// the loss_interval is not tested again. A group that is not in use has no balance
+// (urltest_rest.go).
 func (g *URLTestGroup) updateBalance() {
 	b := g.balance.Load()
 	if g.mode != modeBalance || b == nil || g.restBalance(b) {
@@ -116,43 +128,44 @@ func (g *URLTestGroup) updateBalance() {
 	}
 	view := g.lossView()
 	b.access.Lock()
+	inBalance := slices.Clone(b.tcp)
 	previous := slices.DeleteFunc(slices.Clone(b.tcp), func(member adapter.Outbound) bool {
 		return slices.Contains(b.unchecked, member)
 	})
 	b.access.Unlock()
-	failed := make(map[string]bool)
-	tested := make(map[string]bool)
-	var tcp []adapter.Outbound
-	for {
-		tcp = g.balanceMembers(N.NetworkTCP, view, failed)
-		again := false
-		for _, member := range tcp {
-			tag := basegroup.RealTag(member, N.NetworkTCP)
-			if g.downloadLink == "" || member.Type() == C.TypeBlock || slices.Contains(previous, member) || tested[tag] || g.downloadPassed(tag) {
-				continue
-			}
-			tested[tag] = true
-			start := time.Now()
-			if g.downloadStopped(tag, member) {
-				g.setFrozen(tag, start)
-				g.recoveryFailed(tag)
-				failed[tag] = true
-				again = true
-				break
-			}
-			g.setFrozen(tag, time.Time{})
+	// A member that is not in the balance comes in at the selection its download test asks
+	// for when it is done (startDownloadTest), not before; it keeps its place among the best
+	// meanwhile, so that no other is tested for it. Those in the balance since the group
+	// came into use (startBalance), whose test began with its first connections, stay in
+	// until their test stops (unchecked).
+	held := make(map[string]bool)
+	var tcp, unchecked []adapter.Outbound
+	for _, member := range g.balanceMembers(N.NetworkTCP, view, nil) {
+		tag := group.RealTag(member, N.NetworkTCP)
+		if g.downloadLink == "" || member.Type() == C.TypeBlock || slices.Contains(previous, member) || g.downloadTestedWithin(tag, g.loss.interval) {
+			tcp = append(tcp, member)
+			continue
 		}
-		if !again || g.closed.Load() {
-			break
+		g.startDownloadTest(tag, member, func() bool { return g.downloadTestedWithin(tag, g.loss.interval) })
+		if slices.Contains(inBalance, member) {
+			tcp = append(tcp, member)
+			unchecked = append(unchecked, member)
+			continue
+		}
+		held[tag] = true
+	}
+	var udp []adapter.Outbound
+	for _, member := range g.balanceMembers(N.NetworkUDP, view, nil) {
+		if !held[group.RealTag(member, N.NetworkUDP)] {
+			udp = append(udp, member)
 		}
 	}
-	udp := g.balanceMembers(N.NetworkUDP, view, failed)
 	if g.restBalance(b) {
 		// the download tests took longer than the use
 		return
 	}
 	g.useStart.Lock()
-	changed := g.putBalance(b, tcp, udp, nil)
+	changed := g.putBalance(b, tcp, udp, unchecked)
 	g.useStart.Unlock()
 	if changed {
 		// the members in use changed: the manager of idle connections keeps theirs
@@ -260,13 +273,23 @@ func rendezvous(key string, members []adapter.Outbound) adapter.Outbound {
 }
 
 // balanced chooses the member a connection of the network goes by, and returns what to
-// call when the connection is closed; nil when the balance has no member for it. The members
-// are those of the balance that are of the group and up now: one that went down since the
-// last selection takes no device.
+// call when the connection is closed; nil when the balance has no member for it.
 func (g *URLTestGroup) balanced(ctx context.Context, network string) (adapter.Outbound, func()) {
+	member, b, device := g.balanceChoose(ctx, network)
+	if member == nil {
+		return nil, nil
+	}
+	return member, b.hold(device)
+}
+
+// balanceChoose chooses the member of the balance a connection of the network goes by, for
+// the device it comes from; nil when the balance has no member for it. The members are those
+// of the balance that are of the group and up now: one that went down since the last
+// selection takes no device. The connection is counted when it is dialed (hold).
+func (g *URLTestGroup) balanceChoose(ctx context.Context, network string) (adapter.Outbound, *balancer, *balanceDevice) {
 	b := g.balance.Load()
 	if b == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	key := balanceKey(ctx)
 	now := time.Now()
@@ -283,7 +306,7 @@ func (g *URLTestGroup) balanced(ctx context.Context, network string) (adapter.Ou
 		}
 	}
 	if len(members) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if now.Sub(b.lastSweep) > balanceForget/6 {
 		b.lastSweep = now
@@ -323,10 +346,18 @@ func (g *URLTestGroup) balanced(ctx context.Context, network string) (adapter.Ou
 		member = rendezvous(key, members)
 		device.member = member
 	}
-	device.active++
 	device.last = now
+	return member, b, device
+}
+
+// hold counts a connection of the device, and returns what to call when it is closed.
+func (b *balancer) hold(device *balanceDevice) func() {
+	b.access.Lock()
+	device.active++
+	device.last = time.Now()
+	b.access.Unlock()
 	var once sync.Once
-	return member, func() {
+	return func() {
 		once.Do(func() {
 			b.access.Lock()
 			device.active--

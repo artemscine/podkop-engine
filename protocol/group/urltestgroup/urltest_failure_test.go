@@ -40,7 +40,7 @@ func newTestURLTest(t *testing.T, link string, members ...*testMember) (*URLTest
 	for i, member := range members {
 		group.history.StoreURLTestHistory(member.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: uint16(10 + 100*i)})
 	}
-	group.performUpdateCheck()
+	settle(t, group)
 	require.Equal(t, members[0].Tag(), group.selectedOutboundTCP.Load().Tag())
 	return &URLTest{group: group, logger: log.NewNOPFactory().NewLogger("urltest")}, group
 }
@@ -55,11 +55,9 @@ func waitSelected(t *testing.T, group *URLTestGroup, tag string) {
 func confirmState(group *URLTestGroup, tag string) (memberConfirm, bool) {
 	group.confirmAccess.Lock()
 	defer group.confirmAccess.Unlock()
-	state := group.confirms[tag]
-	if state == nil {
-		return memberConfirm{}, false
-	}
-	return *state, true
+	// a member whose failures were never looked at has no failure noted
+	state := group.state(tag).confirm
+	return state, !state.lastFailure.IsZero()
 }
 
 func waitConfirmed(t *testing.T, group *URLTestGroup, tag string) memberConfirm {
@@ -77,8 +75,8 @@ func waitConfirmed(t *testing.T, group *URLTestGroup, tag string) memberConfirm 
 func allowConfirm(group *URLTestGroup, tag string, lastFailure time.Time) {
 	group.confirmAccess.Lock()
 	defer group.confirmAccess.Unlock()
-	group.confirms[tag].notBefore = time.Time{}
-	group.confirms[tag].lastFailure = lastFailure
+	group.state(tag).confirm.notBefore = time.Time{}
+	group.state(tag).confirm.lastFailure = lastFailure
 }
 
 // A protocol that contacts only its server failed to dial: that is a failed URL test of
@@ -200,9 +198,9 @@ func TestURLTestPersistentFalseAlarm(t *testing.T) {
 	_, _ = urlTest.DialContext(context.Background(), N.NetworkTCP, deadSite)
 	waitConfirmed(t, group, "socks")
 	group.confirmAccess.Lock()
-	group.confirms["socks"].pause = group.interval  // the pause has grown to the interval
-	group.confirms["socks"].notBefore = time.Time{} // and has passed, a failure every second
-	group.confirms["socks"].lastFailure = time.Now().Add(-time.Second)
+	group.state("socks").confirm.pause = group.interval  // the pause has grown to the interval
+	group.state("socks").confirm.notBefore = time.Time{} // and has passed, a failure every second
+	group.state("socks").confirm.lastFailure = time.Now().Add(-time.Second)
 	group.confirmAccess.Unlock()
 	_, _ = urlTest.DialContext(context.Background(), N.NetworkTCP, deadSite)
 	require.Eventually(t, func() bool { return requests.Load() == 2 }, 2*time.Second, 5*time.Millisecond)
@@ -488,7 +486,7 @@ func TestURLTestSelectionConcurrentSwitch(t *testing.T) {
 	for i := range 50 {
 		group.history.StoreURLTestHistory("first", &adapter.URLTestHistory{Time: time.Now(), Delay: uint16(10 + 200*(i%2))})
 		group.history.StoreURLTestHistory("second", &adapter.URLTestHistory{Time: time.Now(), Delay: 110})
-		group.performUpdateCheck()
+		settle(t, group)
 	}
 	close(stop)
 	wg.Wait()

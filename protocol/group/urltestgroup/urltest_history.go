@@ -8,23 +8,6 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 )
 
-func (g *URLTestGroup) storeHistory(tag string, history *adapter.URLTestHistory) {
-	g.history.StoreURLTestHistory(tag, history)
-	g.checkedMembers.Store(tag, struct{}{})
-	if g.sharedHistory != nil {
-		g.sharedHistory.CopyMemberFrom(g.history, tag, true, false, false)
-	}
-}
-
-func (g *URLTestGroup) deleteHistory(tag string) {
-	at := time.Now()
-	g.history.StoreURLTestFailure(tag, at)
-	g.checkedMembers.Store(tag, struct{}{})
-	if g.sharedHistory != nil {
-		g.sharedHistory.StoreURLTestFailure(tag, at)
-	}
-}
-
 // MemberHistory reads the evidence used to choose a member. A nested URLTest
 // chooses by its own check, not the URL of the group above it.
 // A selector is tested by the group containing it and uses that group's store.

@@ -38,6 +38,9 @@ const ruleSetFileSuffix = ".rule-sets"
 const ruleSetFileWriting = ".new"
 
 func (c *CacheFile) ruleSetDirectory() string {
+	// podkop-engine: the path changes when the cache moves (runtime_file.go)
+	c.dbAccess.RLock()
+	defer c.dbAccess.RUnlock()
 	return c.path + ruleSetFileSuffix
 }
 
@@ -182,7 +185,9 @@ func (c *CacheFile) saveRuleSetFile(tag string, set *adapter.SavedBinary) error 
 
 // moveRuleSetsToFiles moves the rule sets an earlier version kept in the database into
 // their files, one at a time; one that cannot be written stays where it is and is read
-// from there.
+// from there. A damaged page found on the way resets the database (resetDB): the rule sets
+// not moved yet are not read from the database it replaced, and the start goes on with the
+// one the reset left, a new one or none.
 func (c *CacheFile) moveRuleSetsToFiles() {
 	var tags []string
 	_ = c.view(func(t *bbolt.Tx) error {
@@ -198,7 +203,12 @@ func (c *CacheFile) moveRuleSetsToFiles() {
 	for _, tag := range tags {
 		var saved adapter.SavedBinary
 		err := c.view(func(t *bbolt.Tx) error {
-			return saved.UnmarshalBinary(c.bucket(t, bucketRuleSet).Get([]byte(tag)))
+			// the bucket is gone when a reset replaced the database on the way
+			bucket := c.bucket(t, bucketRuleSet)
+			if bucket == nil {
+				return os.ErrNotExist
+			}
+			return saved.UnmarshalBinary(bucket.Get([]byte(tag)))
 		})
 		if err != nil {
 			continue
@@ -217,8 +227,12 @@ func (c *CacheFile) moveRuleSetsToFiles() {
 const compactFrom = 8 << 20
 
 // compactSparse writes the database anew into a file of the size of what it holds when
-// more than half of a big file is free pages, and returns the database to use.
+// more than half of a big file is free pages, and returns the database to use. db is nil
+// when a reset in the move could not replace a damaged database: there is none to compact.
 func (c *CacheFile) compactSparse(db *bbolt.DB) (*bbolt.DB, error) {
+	if db == nil {
+		return nil, nil
+	}
 	info, err := os.Stat(c.path)
 	if err != nil || info.Size() < compactFrom {
 		return db, nil
@@ -261,8 +275,13 @@ func (c *CacheFile) compactSparse(db *bbolt.DB) (*bbolt.DB, error) {
 }
 
 // pruneRuleSetFiles removes the files of the directory that no record names (of any cache
-// ID), and files whose write was cut.
+// ID), and files whose write was cut. db is nil when the start has no database
+// (compactSparse): nothing tells then which files are named, and they stay until a start
+// that has one.
 func (c *CacheFile) pruneRuleSetFiles(db *bbolt.DB) {
+	if db == nil {
+		return
+	}
 	entries, err := os.ReadDir(c.ruleSetDirectory())
 	if err != nil {
 		return

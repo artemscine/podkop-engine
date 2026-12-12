@@ -164,8 +164,14 @@ func startCapture(conn *net.TCPConn) (*capture, error) {
 	return c, nil
 }
 
+// htons is a 16-bit value as the kernel reads it in the byte order of the network: the
+// bytes swapped on a little-endian processor, the value itself on a big-endian one (MIPS
+// of ath79). Swapped there, the protocol of the packet socket named one no packet has, and
+// the capture of every probe counted nothing.
 func htons(value uint16) uint16 {
-	return value<<8 | value>>8
+	var bytes [2]byte
+	binary.BigEndian.PutUint16(bytes[:], value)
+	return binary.NativeEndian.Uint16(bytes[:])
 }
 
 func (c *capture) setup() error {

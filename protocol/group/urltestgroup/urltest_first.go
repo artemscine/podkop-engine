@@ -25,8 +25,8 @@ func (g *URLTestGroup) lossProbeSize(tag string) int64 {
 	if now.Sub(g.usedSince.Load()) >= g.loss.interval || !g.history.LossNotCounted(tag).IsZero() {
 		return urltest.LossProbeSmall
 	}
-	if started, probed := g.switchProbed.Load(tag); probed && now.Sub(started.(time.Time)) < g.loss.interval {
-		if last, _ := g.history.LossAttempt(tag); !last.Before(started.(time.Time)) {
+	if started, probed := g.state(tag).switchProbed.load(); probed && now.Sub(started) < g.loss.interval {
+		if last, _ := g.history.LossAttempt(tag); !last.Before(started) {
 			return urltest.LossProbeSmall
 		}
 		// one before a switch that was given up for want of its turn
@@ -42,15 +42,16 @@ func (g *URLTestGroup) lossProbeSize(tag string) int64 {
 // comes meanwhile takes this one for it.
 func (g *URLTestGroup) firstLossProbe(tag string, member adapter.Outbound) {
 	started := time.Now()
-	if _, running := g.switchProbes.LoadOrStore(tag, started); running {
+	state := g.state(tag)
+	if _, began := state.switchProbe.begin(started); !began {
 		return
 	}
 	g.probeLoss(tag, member, urltest.LossProbeLarge, true)
 	if last, _ := g.history.LossAttempt(tag); !last.Before(started) {
 		// one that was made: not one that had no turn
-		g.switchProbed.Store(tag, started)
+		state.switchProbed.store(started)
 	}
-	g.switchProbes.CompareAndDelete(tag, started)
+	state.switchProbe.end(started)
 	if g.ctx.Err() == nil {
 		g.requestUpdateCheck()
 	}

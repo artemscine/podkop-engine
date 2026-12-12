@@ -104,15 +104,20 @@ func (g *URLTestGroup) now() time.Duration {
 }
 
 func (g *URLTestGroup) memberResponses(tag string) *memberResponses {
-	value, loaded := g.responses.Load(tag)
-	if !loaded {
-		value, _ = g.responses.LoadOrStore(tag, &memberResponses{
+	state := g.state(tag)
+	responses := state.responses.Load()
+	if responses == nil {
+		responses = &memberResponses{
 			pending:     make(map[*responseConn]struct{}),
 			evidence:    make(map[*responseConn]struct{}),
 			passedHosts: make(map[string]time.Duration),
-		})
+		}
+		if !state.responses.CompareAndSwap(nil, responses) {
+			responses = state.responses.Load()
+		}
+		g.answers.Store(true)
 	}
-	return value.(*memberResponses)
+	return responses
 }
 
 // watchResponse wraps a TCP connection dialed through member.
@@ -121,7 +126,7 @@ func (g *URLTestGroup) watchResponse(conn net.Conn, member adapter.Outbound, des
 		return conn
 	}
 	tag := group.RealTag(member, N.NetworkTCP)
-	if g.history.LoadURLTestHistory(tag) == nil {
+	if !g.alive(tag) {
 		return conn
 	}
 	responses := g.memberResponses(tag)
@@ -231,11 +236,10 @@ func (g *URLTestGroup) addEvidence(c *responseConn, lastWrite time.Duration) boo
 // memberTestPassed refutes the evidence older than a passed test of the member that began
 // at start, and lets the destinations it was about count no more for an interval.
 func (g *URLTestGroup) memberTestPassed(tag string, start time.Time) {
-	value, loaded := g.responses.Load(tag)
-	if !loaded {
+	responses := g.state(tag).responses.Load()
+	if responses == nil {
 		return
 	}
-	responses := value.(*memberResponses)
 	began := start.Sub(g.epoch)
 	now := g.now()
 	responses.access.Lock()
@@ -414,14 +418,18 @@ func (c *responseConn) Close() error {
 // group has switched away from after they lost their test result: their answers will not
 // come. When every member is down the selection stays, and so do its connections.
 func (g *URLTestGroup) closeUnanswered() {
+	if !g.answers.Load() {
+		// no connection of the group was ever watched
+		return
+	}
 	selected := g.selectedOutboundTCP.Load()
 	var unanswered []*responseConn
-	g.responses.Range(func(key, value any) bool {
+	g.states.Range(func(key, value any) bool {
 		tag := key.(string)
-		if g.history.LoadURLTestHistory(tag) != nil || (selected != nil && group.RealTag(selected, N.NetworkTCP) == tag) {
+		responses := value.(*memberState).responses.Load()
+		if responses == nil || g.alive(tag) || (selected != nil && group.RealTag(selected, N.NetworkTCP) == tag) {
 			return true
 		}
-		responses := value.(*memberResponses)
 		responses.access.Lock()
 		for c := range responses.pending {
 			unanswered = append(unanswered, c)

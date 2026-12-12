@@ -4,11 +4,12 @@ import (
 	"net"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	basegroup "github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -43,24 +44,40 @@ func (s *URLTest) TakeOver(previous adapter.Outbound) {
 	for _, member := range from.members {
 		if members[member] {
 			shared[member] = true
-			sharedTags[member.Tag()] = true
+			for _, network := range member.Network() {
+				if tag := basegroup.RealTag(member, network); tag != "" {
+					sharedTags[tag] = true
+				}
+			}
 		}
 	}
 	sameCheck := slices.Equal(g.links, from.links) && g.interval == from.interval
+	sameUDP := slices.Equal(g.udpServers, from.udpServers)
+	sameDownload := g.downloadLink == from.downloadLink
 	if selected := from.selectedOutboundTCP.Load(); sameCheck && selected != nil && shared[selected] {
 		g.selectedOutboundTCP.Store(selected)
 	}
-	if selected := from.selectedOutboundUDP.Load(); sameCheck && selected != nil && shared[selected] {
+	if selected := from.selectedOutboundUDP.Load(); sameCheck && sameUDP && selected != nil && shared[selected] {
 		g.selectedOutboundUDP.Store(selected)
 	}
-	if frozen := from.frozen.Load(); sameCheck && g.downloadLink == from.downloadLink && len(frozen) > 0 {
-		kept := make(map[string]time.Time)
-		for tag, at := range frozen {
-			if sharedTags[tag] {
-				kept[tag] = at
+	if sameCheck && sameDownload {
+		// A background download can still finish on the retiring group. Copy
+		// the freeze, its reason and its backoff as one observation.
+		from.frozenAccess.Lock()
+		from.states.Range(func(key, value any) bool {
+			tag, previous := key.(string), value.(*memberState)
+			if at, isFrozen := previous.frozen.load(); isFrozen && sharedTags[tag] {
+				state := g.state(tag)
+				state.frozenSlow.Store(previous.frozenSlow.Load())
+				state.frozenStops = previous.frozenStops
+				if _, wasHeld := state.frozen.load(); !wasHeld {
+					g.held.Add(1)
+				}
+				state.frozen.store(at)
 			}
-		}
-		g.frozen.Store(kept)
+			return true
+		})
+		from.frozenAccess.Unlock()
 	}
 	// a group in use goes on as one: its loss probes do not wait for the next connection
 	g.lastUse.Store(from.lastUse.Load())
@@ -68,27 +85,23 @@ func (s *URLTest) TakeOver(previous adapter.Outbound) {
 	// Recovery is evidence about the same server objects, not merely their reusable tags.
 	// Copy it: an in-flight round of the retiring group must not change the successor's proof.
 	if sameCheck {
-		for member := range shared {
-			for _, network := range member.Network() {
-				tag := basegroup.RealTag(member, network)
-				g.history.CopyMemberFrom(from.history, tag, true, g.downloadLink == from.downloadLink, g.loss.link == from.loss.link)
-				if _, checked := from.checkedMembers.Load(tag); checked {
-					g.checkedMembers.Store(tag, struct{}{})
+		for tag := range sharedTags {
+			g.history.CopyMemberFrom(from.history, tag, true, sameDownload, g.loss.link == from.loss.link)
+			if _, checked := from.checkedMembers.Load(tag); checked {
+				g.checkedMembers.Store(tag, struct{}{})
+			}
+			if sameUDP && len(g.udpServers) > 0 && g.alive(tag) {
+				if result, tested := from.history.LoadUDPResult(tag); tested {
+					g.history.StoreUDPResult(tag, result)
 				}
 			}
 		}
-	}
-	if sameCheck && g.fallbackRecovery != nil && from.fallbackRecovery != nil {
-		proofTags := make(map[string]bool)
-		for member := range shared {
-			for _, network := range member.Network() {
-				proofTags[basegroup.RealTag(member, network)] = true
-			}
+		if g.fallbackRecovery != nil && from.fallbackRecovery != nil {
+			g.fallbackRecovery.takeOver(from.fallbackRecovery, sharedTags)
 		}
-		g.fallbackRecovery.takeOver(from.fallbackRecovery, proofTags)
 	}
 	// a balance goes on with its devices: their connections end on the balancer they began on
-	if sameCheck && g.mode == from.mode && g.loss == from.loss {
+	if sameCheck && sameDownload && sameUDP && g.mode == from.mode && g.loss == from.loss {
 		g.takeBalance(from)
 	}
 	g.hotStart = true
@@ -123,7 +136,14 @@ func (s *URLTest) ReleaseMembers() {
 	g.access.Lock()
 	g.outbounds, g.fallbacks, g.members = nil, nil, nil
 	g.access.Unlock()
-	g.frozen.Store(nil)
+	// under the lock of the freezes: a download test of the group may still end
+	g.frozenAccess.Lock()
+	g.states.Range(func(_, value any) bool {
+		value.(*memberState).frozen.clear()
+		return true
+	})
+	g.held.Store(0)
+	g.frozenAccess.Unlock()
 }
 
 // MembersInUse are the members the connections the group dialed that are open go through.
@@ -216,23 +236,74 @@ func (c *useConn) Upstream() any {
 	return c.Conn
 }
 
-// usePacketConn is useConn of a packet connection, as interrupt.PacketConn.
+// usePacketConn is useConn of a packet connection, as interrupt.PacketConn. With a flow
+// (urltest_udp.go) it tells the first packet written and the first one read: the copy loop
+// reads and writes below it and reports through the counters, and a caller that reads and
+// writes the connection itself is seen by the methods.
 type usePacketConn struct {
 	N.NetPacketConn
 	done func()
 	once sync.Once
+	flow *udpFlow
 }
 
-func (g *URLTestGroup) newUsePacketConn(member adapter.Outbound, conn net.PacketConn, isExternal bool, balanced func()) net.PacketConn {
+func (g *URLTestGroup) newUsePacketConn(member adapter.Outbound, conn net.PacketConn, isExternal bool, balanced func(), flow *udpFlow) net.PacketConn {
 	remove := g.interruptGroup.Add(conn, isExternal)
 	release := g.use(member)
-	return &usePacketConn{NetPacketConn: bufio.NewPacketConn(conn), done: func() {
+	return &usePacketConn{NetPacketConn: bufio.NewPacketConn(conn), flow: flow, done: func() {
 		remove()
 		release()
 		if balanced != nil {
 			balanced()
 		}
+		if flow != nil {
+			flow.closed()
+		}
 	}}
+}
+
+func (c *usePacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	destination, err := c.NetPacketConn.ReadPacket(buffer)
+	if err == nil && c.flow != nil {
+		c.flow.read()
+	}
+	return destination, err
+}
+
+func (c *usePacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if c.flow != nil {
+		c.flow.wrote()
+	}
+	return c.NetPacketConn.WritePacket(buffer, destination)
+}
+
+func (c *usePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.NetPacketConn.ReadFrom(p)
+	if err == nil && c.flow != nil {
+		c.flow.read()
+	}
+	return n, addr, err
+}
+
+func (c *usePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.flow != nil {
+		c.flow.wrote()
+	}
+	return c.NetPacketConn.WriteTo(p, addr)
+}
+
+func (c *usePacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc) {
+	if c.flow == nil {
+		return c.NetPacketConn, nil
+	}
+	return c.NetPacketConn, []N.CountFunc{func(int64) { c.flow.read() }}
+}
+
+func (c *usePacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
+	if c.flow == nil {
+		return c.NetPacketConn, nil
+	}
+	return c.NetPacketConn, []N.CountFunc{func(int64) { c.flow.wrote() }}
 }
 
 func (c *usePacketConn) Close() error {
@@ -241,11 +312,11 @@ func (c *usePacketConn) Close() error {
 }
 
 func (c *usePacketConn) ReaderReplaceable() bool {
-	return true
+	return c.flow == nil
 }
 
 func (c *usePacketConn) WriterReplaceable() bool {
-	return true
+	return c.flow == nil
 }
 
 func (c *usePacketConn) Upstream() any {

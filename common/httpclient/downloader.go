@@ -3,6 +3,7 @@ package httpclient
 import (
 	"cmp"
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"sync"
@@ -392,6 +393,12 @@ func (d *Downloader) Download(ctx context.Context, host string, try adapter.HTTP
 					d.memory.brought(host, item.way, item.took, item.bytes)
 					return item.way, nil
 				}
+			}
+			var final *adapter.HTTPDownloadFinal
+			if errors.As(err, &final) {
+				// the answer of the server: the way is not at fault, and the ways that are
+				// left would bring the same
+				return "", E.Cause(err, item.way)
 			}
 			if ctx.Err() == nil {
 				// a way cut by the caller's deadline is not known to be bad

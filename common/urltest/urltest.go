@@ -98,6 +98,22 @@ func (s *HistoryStorage) Close() error {
 	return nil
 }
 
+// DialError is the failure of a URL test whose dial through the detour failed
+// (podkop-engine): the request never went out, so the failure says nothing of the URL.
+// Through an outbound whose dial contacts only its own server it is that server which was
+// not reached, and a test with another URL would fail the same way.
+type DialError struct {
+	Err error
+}
+
+func (e *DialError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *DialError) Unwrap() error {
+	return e.Err
+}
+
 func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) {
 	ctx = ContextWithTest(ctx)
 	multiplexOutbound, isMultiplexOutbound := common.Cast[adapter.OutboundWithMultiplex](detour)
@@ -136,7 +152,8 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 	start := time.Now()
 	instance, err := detour.DialContext(ctx, "tcp", M.ParseSocksaddrHostPortStr(hostname, port))
 	if err != nil {
-		return
+		// podkop-engine: nothing was asked of the URL (DialError)
+		return 0, &DialError{err}
 	}
 	defer instance.Close()
 	if N.NeedHandshakeForWrite(instance) {

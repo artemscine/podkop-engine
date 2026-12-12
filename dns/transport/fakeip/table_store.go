@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"net/netip"
 	"slices"
 	"strings"
@@ -364,6 +365,10 @@ type TableStore struct {
 	done     chan struct{}
 	loopDone chan struct{}
 
+	// startOffset tells where in its ring a range begins that nothing was saved for, see
+	// startAnywhere: a number below the count of its addresses
+	startOffset func(usable uint32) uint32
+
 	testStorage tableStorage
 	manual      bool                     // tests move the clock and call sweep and save themselves
 	removed     func(p *pool, r *record) // tests: a record is removed by the rules of the store
@@ -380,6 +385,7 @@ func NewTableStore(ctx context.Context, logger logger.Logger, inet4Range netip.P
 		sweepInterval: sweepInterval,
 		saveRetry:     saveRetry,
 		wake:          make(chan struct{}, 1),
+		startOffset:   rand.Uint32N,
 	}
 	// not zero, so that records read at start can be given a time of use in the past
 	store.startTick = store.idleTicks + 2
@@ -425,9 +431,15 @@ func (s *TableStore) Start() error {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil && cacheFile.StoreFakeIP() {
 			table, isTable := cacheFile.(tableStorage)
-			if isTable {
+			// a cache file that could not be opened has told so itself (cachefile.StartError):
+			// the addresses are kept in memory, without a line of this store for every read
+			// and save that file would refuse
+			switch {
+			case adapter.CacheFileUnopened(cacheFile):
+				s.logger.Warn("fakeip: the cache file is not open, addresses are not saved")
+			case isTable:
 				storage = table
-			} else {
+			default:
 				s.logger.Warn("fakeip: the cache file cannot keep the address table, addresses are not saved")
 			}
 		}
@@ -435,6 +447,10 @@ func (s *TableStore) Start() error {
 	s.started = time.Now()
 	if storage != nil {
 		s.load(storage)
+	} else {
+		for _, p := range s.pools() {
+			s.startAnywhere(p)
+		}
 	}
 	if !s.manual {
 		s.done = make(chan struct{})
@@ -442,6 +458,17 @@ func (s *TableStore) Start() error {
 		go s.loop()
 	}
 	return nil
+}
+
+// startAnywhere begins a range that has neither a saved position nor a saved address (no
+// storage, a new or a replaced cache file, another range than the saved one) at a place of
+// its ring taken at random. The table of before is lost then, but clients may still hold
+// its addresses: begun at the first address again, the store would soon give those very
+// addresses to other domains, and such a client would reach another site under an address
+// it kept. Begun anywhere, an address of before most likely has no domain, and its
+// connection is refused until the client asks again.
+func (s *TableStore) startAnywhere(p *pool) {
+	p.next = p.first + s.startOffset(p.usable())%p.usable()
 }
 
 func (s *TableStore) load(storage tableStorage) {
@@ -478,6 +505,9 @@ func (s *TableStore) load(storage tableStorage) {
 		// restart no record is released or gives way before it is unused for the usual
 		// time
 		last, positioned := p.restore(current, s.startTick-1)
+		if !positioned && len(p.byOffset) == 0 {
+			s.startAnywhere(p)
+		}
 		count += len(p.byOffset)
 		if positioned && !clean && s.protectTicks > 0 {
 			// they turn unused protectTime after the start

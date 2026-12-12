@@ -96,6 +96,12 @@ func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.H
 }
 
 func (s *LocalRuleSet) reloadFile(path string) error {
+	// one big list at a time (podkop-engine, rule_set_heavy.go)
+	release, err := parseTurnOfFile(s.ctx, path)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var ruleSet option.PlainRuleSetCompat
 	switch s.fileFormat {
 	case C.RuleSetFormatSource, "":

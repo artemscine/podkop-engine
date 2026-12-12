@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -58,6 +59,7 @@ type URLTest struct {
 	interruptExternalConnections bool
 	mode                         string
 	loss                         lossOptions
+	udpServers                   []M.Socksaddr
 }
 
 func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.URLTestOutboundOptions) (adapter.Outbound, error) {
@@ -90,10 +92,15 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if len(outbound.tags) == 0 && len(outbound.fallbackTags) == 0 {
 		return nil, E.New("missing tags")
 	}
-	for i, tag := range outbound.tags {
-		if slices.Contains(outbound.tags[:i], tag) {
+	// by a set, as upstream's group checks since 1.14.7: a list of thousands of members is
+	// not compared member by member
+	tagSet := make(map[string]struct{}, len(outbound.tags))
+	for _, tag := range outbound.tags {
+		_, loaded := tagSet[tag]
+		if loaded {
 			return nil, E.New("duplicate tag: ", tag)
 		}
+		tagSet[tag] = struct{}{}
 	}
 	if len(outbound.fallbackTags) > 0 {
 		listed := make(map[string]bool, len(all))
@@ -119,6 +126,10 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return nil, err
 	}
 	outbound.downloadLink, err = groupDownloadLink(options.DownloadURL)
+	if err != nil {
+		return nil, err
+	}
+	outbound.udpServers, err = parseUDPTest(options.UDPTest)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +169,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		group.fallbackRecovery = newFallbackRecovery(s.recoveryOptions)
 		group.fallbackFastest = s.fallbackFastest
 		group.links = s.links
+		group.udpServers = s.udpServers
 		group.mode, group.loss = s.mode, s.loss
 		if s.mode == modeBalance {
 			group.balance.Store(newBalancer())
@@ -283,24 +295,16 @@ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 func (s *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	s.group.Touch()
 	s.group.usedBy(ctx)
-	var outbound adapter.Outbound
 	switch N.NetworkName(network) {
-	case N.NetworkTCP:
-		outbound = s.group.selectedOutboundTCP.Load()
-	case N.NetworkUDP:
-		outbound = s.group.selectedOutboundUDP.Load()
+	case N.NetworkTCP, N.NetworkUDP:
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
-	balanced, release := s.group.balanced(ctx, N.NetworkName(network))
-	if balanced != nil {
-		outbound = balanced
-	} else if outbound == nil || s.group.selectionPending(outbound) {
-		outbound, _ = s.group.Select(network)
-	}
+	outbound, release := s.group.chosen(ctx, N.NetworkName(network))
 	if outbound == nil {
 		return nil, E.New("missing supported outbound")
 	}
+	s.group.fallenBy(ctx, outbound)
 	start := time.Now()
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err == nil {
@@ -345,19 +349,18 @@ func memberError(member adapter.Outbound, err error) error {
 func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	s.group.Touch()
 	s.group.usedBy(ctx)
-	outbound := s.group.selectedOutboundUDP.Load()
-	balanced, release := s.group.balanced(ctx, N.NetworkUDP)
-	if balanced != nil {
-		outbound = balanced
-	} else if outbound == nil || s.group.selectionPending(outbound) {
-		outbound, _ = s.group.Select(N.NetworkUDP)
-	}
+	outbound, release := s.group.chosen(ctx, N.NetworkUDP)
 	if outbound == nil {
 		return nil, E.New("missing supported outbound")
 	}
+	s.group.fallenBy(ctx, outbound)
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err == nil {
-		return s.group.newUsePacketConn(outbound, conn, interrupt.IsExternalConnectionFromContext(ctx), release), nil
+		var flow *udpFlow
+		if !urltest.TestFromContext(ctx) {
+			flow = s.group.watchUDP(outbound, destination)
+		}
+		return s.group.newUsePacketConn(outbound, conn, interrupt.IsExternalConnectionFromContext(ctx), release, flow), nil
 	}
 	if release != nil {
 		release()
@@ -400,24 +403,52 @@ type URLTestGroup struct {
 	lastUse                      common.TypedValue[time.Time] // of a connection that is no test (used)
 	usedSince                    common.TypedValue[time.Time] // when the group came into use last (used)
 	updatePending                atomic.Bool
-	confirmAccess                sync.Mutex
-	confirms                     map[string]*memberConfirm
-	unansweredConfirms           map[string]*memberConfirm
-	epoch                        time.Time
-	successes                    sync.Map // member tag → *atomic.Int64, its last successful TCP dial, since epoch
 	checkedMembers               sync.Map // member tag → struct{}, a conclusive check or failure judgment
-	localFailures                sync.Map // member tag → a failure of this host's own network waits to be judged
+	fallbackRecovery             *fallbackRecovery
+	fallbackFastest              bool
+	// what the group keeps of each member, by its real tag (urltest_member.go): *memberState;
+	// how many of them are held by the download test (frozen or slow), and whether any has
+	// the first answers of its connections watched: a selection looks at no record for what
+	// none has
+	states  sync.Map
+	held    atomic.Int32
+	answers atomic.Bool
+	// confirmAccess guards the tests of failed and of unanswered connections of the records
+	// (confirmWith)
+	confirmAccess sync.Mutex
+	epoch         time.Time
 	// when the network last paused or woke, and when the pause in force was reported,
 	// since epoch (networkChangedSince, networkPaused)
-	networkEvent     atomic.Int64
-	networkPauseAt   atomic.Int64
-	networkCallback  *list.Element[pause.Callback]
-	fallbackRecovery *fallbackRecovery
-	fallbackFastest  bool
-	downloadLink     string
-	frozen           common.TypedValue[map[string]time.Time] // member tag → when it last failed the download test
-	responses        sync.Map                                // member tag → *memberResponses
-	responsesClosed  atomic.Bool
+	networkEvent    atomic.Int64
+	networkPauseAt  atomic.Int64
+	networkCallback *list.Element[pause.Callback]
+	downloadLink    string
+	responsesClosed atomic.Bool
+	// the download tests, which run on their own (urltest_download.go): frozenAccess guards
+	// the writes of a freeze and the count of the stops of a member (setFrozen); how many
+	// tests were started and have ended
+	// the time limit of a download test (downloadTestTimeout when the group was made: the
+	// tests run on their own and read no variable of the package)
+	downloadTimeout  time.Duration
+	frozenAccess     sync.Mutex
+	downloadsStarted atomic.Int64
+	downloadsEnded   atomic.Int64
+	// deadAccess guards the rounds the members failed in a row (urltest_dead.go)
+	deadAccess sync.Mutex
+	// the records of the connections of the box, what they tell of the members in use, and
+	// the members whose silent connections were closed (urltest_stalled.go)
+	flows       *trafficcontrol.Manager
+	flowsRemove func()
+	stalled     stalledWatch
+	// the tests of the outbounds while the choice is a fallback because none answers
+	// (urltest_fallen.go)
+	fallen fallenWatch
+	// the DNS servers of the UDP test (none: the UDP of the members is not judged), its time
+	// limit, and when a packet connection was last dialed through the group, since the
+	// epoch (urltest_udp.go)
+	udpServers []M.Socksaddr
+	udpTimeout time.Duration
+	udpUse     atomic.Int64
 	// cancel ends the rounds, the selection and the tests of the group at its close, and
 	// closed tells it was closed: set under access, so that Touch starts no ticker after
 	// (podkop-engine)
@@ -430,13 +461,11 @@ type URLTestGroup struct {
 	uses      map[adapter.Outbound]int
 	// the mode and its options (urltest_loss.go, urltest_balance.go); the loss probes of a
 	// round run while lossRunning
-	mode         string
-	loss         lossOptions
-	balance      atomic.Pointer[balancer]
-	useStart     sync.Mutex // held while the group comes into use (startUse)
-	lossRunning  atomic.Bool
-	switchProbes sync.Map // member tag → when the probe before a switch to it that runs began
-	switchProbed sync.Map // member tag → when the last probe before a switch to it began
+	mode        string
+	loss        lossOptions
+	balance     atomic.Pointer[balancer]
+	useStart    sync.Mutex // held while the group comes into use (startUse)
+	lossRunning atomic.Bool
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, fallbacks []adapter.Outbound, link string, downloadLink string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
@@ -477,10 +506,14 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		interruptExternalConnections: interruptExternalConnections,
 		epoch:                        time.Now(),
 		downloadLink:                 downloadLink,
+		downloadTimeout:              downloadTestTimeout,
+		udpTimeout:                   C.TCPTimeout,
 		uses:                         make(map[adapter.Outbound]int),
 		mode:                         modeFastest,
 	}
 	group.watchPause(group.pause)
+	group.watchFlows(service.PtrFromContext[trafficcontrol.Manager](ctx))
+	group.watchFallen()
 	return group, nil
 }
 
@@ -540,6 +573,10 @@ func (g *URLTestGroup) Close() error {
 		g.pause.UnregisterCallback(g.networkCallback)
 		g.networkCallback = nil
 	}
+	if g.flowsRemove != nil {
+		g.flowsRemove()
+		g.flowsRemove = nil
+	}
 	if g.ticker == nil {
 		return nil
 	}
@@ -556,8 +593,9 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 }
 
 // selectAmong is Select without the members that skip says to pass over. The fastest of the
-// outbounds is chosen, by the tolerance; only when none of them is a candidate, the first
-// fallback that is, in the order of the list.
+// outbounds is chosen, by the tolerance, the member in use by the least of its recent delays
+// (inUseHistory); only when none of them is a candidate, the first fallback that is, in the
+// order of the list.
 func (g *URLTestGroup) selectAmong(network string, skip func(tag string, history *adapter.URLTestHistory) bool) (adapter.Outbound, bool) {
 	chosen, alive := g.selectRecoveryAmong(network, skip, true)
 	if g.fallbackRecovery == nil || (alive && chosen.Type() != C.TypeBlock) {
@@ -588,7 +626,7 @@ func (g *URLTestGroup) selectRecoveryAmong(network string, skip func(tag string,
 		tag := basegroup.RealTag(selected, network)
 		if history := g.memberHistory(selected, network); history != nil && (!confirmed || g.fallbackRecovered(tag)) && (skip == nil || !skip(tag, history)) {
 			minOutbound = selected
-			minDelay = view.delay(tag, history)
+			minDelay = view.delay(tag, g.inUseHistory(tag, history))
 		}
 	}
 	for _, detour := range g.outbounds {
@@ -631,7 +669,7 @@ func (g *URLTestGroup) selectRecoveryAmong(network string, skip func(tag string,
 				if candidate == selected {
 					tag := basegroup.RealTag(selected, network)
 					if history := g.memberHistory(selected, network); history != nil && (!confirmed || g.fallbackRecovered(tag)) && (skip == nil || !skip(tag, history)) {
-						minOutbound, minDelay = selected, history.Delay
+						minOutbound, minDelay = selected, g.inUseHistory(tag, history).Delay
 					}
 					break
 				}
@@ -675,6 +713,38 @@ func (g *URLTestGroup) selectRecoveryAmong(network string, skip func(tag string,
 		return nil, false
 	}
 	return minOutbound, true
+}
+
+// inUseHistory is the result of the member in use as a selection compares it (podkop-engine):
+// its delay is the least its rounds stored within urltest.LeastWindow, or the one stored last
+// when that is less.
+//
+// The URL test of the member in use waits in the queue that the group's traffic through it
+// fills, a download, and the tests of the other members do not. On a stand where it measured
+// 45 ms idle and the next member 209 ms, it measured 251 to 273 ms under one download; the group
+// switched, the queue drained, the member was the fastest again, and the group switched back:
+// 10 switches in the 20 rounds of a download of 10 minutes. The least delay over a window is
+// the delay of its path without that queue, as TCP keeps the least RTT of a connection (Linux,
+// over 5 minutes) and LEDBAT the base delay of a path (RFC 6817); a member that really became
+// slower is left once its faster rounds are older than the window. The other members are
+// compared by the delay they measure now: the least of a candidate that became slower would be
+// its old delay, and the group would switch to it. A member whose test failed has no result and
+// no window (urltest.HistoryStorage.StoreURLTestFailure): it is left at once, as before.
+//
+// On a VM stand at podkop's cadence (a round a minute, the median of five URLs), a download of
+// 15 minutes through a member with a full queue switched the group 4 times without the window
+// and not once with it; past the first 5 minutes of a download the member stays only while its
+// loaded delay is within the tolerance of the next one, and in one case of three the group
+// switched twice. A member that really became slower by 100 ms was left 415 s after its delay
+// rose, against 175 s without the window (lab/runs/2026-12-06-f98min/RESULTS.md). The window
+// holds at intervals of a minute or less: at 3 minutes it holds one loaded round of two, at 5
+// minutes none (lab/runs/2026-12-06-f98min/REVIEW-f98min.md, F1).
+func (g *URLTestGroup) inUseHistory(tag string, history *adapter.URLTestHistory) *adapter.URLTestHistory {
+	least, loaded := g.history.LoadURLTestLeast(tag, time.Now())
+	if !loaded || least >= history.Delay {
+		return history
+	}
+	return &adapter.URLTestHistory{Time: history.Time, Delay: least}
 }
 
 func (g *URLTestGroup) isFallback(detour adapter.Outbound) bool {
@@ -744,6 +814,10 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	result, err := g.urlTestRound(ctx, force, true)
 	g.performUpdateCheck()
 	g.lossRound()
+	// the open connections of the members in use that wait (urltest_stalled.go)
+	g.checkStalled("")
+	// the UDP of the members (urltest_udp.go)
+	g.roundUDP()
 	return result, err
 }
 
@@ -775,10 +849,13 @@ func (g *URLTestGroup) urlTestMembers(ctx context.Context, members []adapter.Out
 			go g.CheckOutbounds(g.ctx, true)
 		}
 	}()
-	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, members, roundPlan(g.links, g.interval, time.Now()), g.interval, force, wait, concurrency, g)
+	// the members that stay down rest from the periodic rounds (urltest_dead.go)
+	members = g.withoutResting(members, force)
+	result := urlTestOutboundsOf(ctx, g, g.outbound, g.history, g.logger, members, roundPlan(g.links, g.interval, time.Now()), g.interval, force, wait, concurrency)
 	if ctx.Err() == nil {
 		// a round cut short (a delay test of the Clash API that timed out) tested only some
 		g.roundDone.Store(true)
+		g.countDead(members)
 	}
 	return result, nil
 }
@@ -789,17 +866,20 @@ type urlTestResult struct {
 }
 
 type urlTestBatch struct {
-	owner    *URLTestGroup
 	ctx      context.Context
 	outbound adapter.OutboundManager
 	history  *urltest.HistoryStorage
-	logger   log.Logger
-	batch    *batch.Batch[any]
-	checked  map[string]bool
-	groups   []adapter.OutboundGroup
-	wait     bool
-	access   sync.Mutex
-	result   map[string]uint16
+	// group is the group whose round this is; nil for a test the Clash API asks for of
+	// outbounds that are not a group of this kind. What the round finds of a member is
+	// written by the group (memberUp, memberDown)
+	group   *URLTestGroup
+	logger  log.Logger
+	batch   *batch.Batch[any]
+	checked map[string]bool
+	groups  []adapter.OutboundGroup
+	wait    bool
+	access  sync.Mutex
+	result  map[string]uint16
 }
 
 // URLTestOutbounds tests outbounds and, through them, the members of nested groups. A nested
@@ -809,19 +889,25 @@ type urlTestBatch struct {
 // client in time, while the selection may run a download test of up to 15 s per candidate.
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool, wait bool) map[string]uint16 {
 	// a test the Clash API asks for has its own URL, and the delay it stores is the one measured
-	return urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, probePlan{links: []string{link}}, interval, force, wait, urlTestConcurrency, nil)
+	return urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, probePlan{links: []string{link}}, interval, force, wait, urlTestConcurrency)
 }
 
 // urlTestConcurrency is how many outbounds a round tests at a time.
 const urlTestConcurrency = 10
 
-func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, plan probePlan, interval time.Duration, force bool, wait bool, concurrency int, owner *URLTestGroup) map[string]uint16 {
+func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, plan probePlan, interval time.Duration, force bool, wait bool, concurrency int) map[string]uint16 {
+	return urlTestOutboundsOf(ctx, nil, outboundManager, history, logger, outbounds, plan, interval, force, wait, concurrency)
+}
+
+// urlTestOutboundsOf is urlTestOutbounds for the round of a group, which writes what the
+// round finds of its members (nil: the history is written as it is).
+func urlTestOutboundsOf(ctx context.Context, owner *URLTestGroup, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, plan probePlan, interval time.Duration, force bool, wait bool, concurrency int) map[string]uint16 {
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](concurrency))
 	testBatch := &urlTestBatch{
-		owner:    owner,
 		ctx:      ctx,
 		outbound: outboundManager,
 		history:  history,
+		group:    owner,
 		logger:   logger,
 		batch:    b,
 		checked:  make(map[string]bool),
@@ -846,7 +932,7 @@ func (b *urlTestBatch) storeLinkResult(plan probePlan, tag string, link string, 
 	if plan.keep == 0 || roundEnded(b.ctx) {
 		return
 	}
-	if owner := b.owner; owner != nil && (owner.ctx.Err() != nil || owner.networkChangedSince(started) || (err != nil && (owner.networkPaused() || localNetworkError(err)))) {
+	if owner := b.group; owner != nil && (owner.ctx.Err() != nil || owner.networkChangedSince(started) || (err != nil && (owner.networkPaused() || localNetworkError(err)))) {
 		return
 	}
 	b.history.StoreURLTestLinkResult(tag, link, err == nil)
@@ -912,8 +998,9 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, plan probePlan, interv
 				started := time.Now()
 				testResult.delay, testResult.err = testOutbound(b.ctx, b.outbound, plan.links[0], detour)
 				b.storeLinkResult(plan, tag, plan.links[0], testResult.err, started)
-				if testResult.err != nil && !roundEnded(b.ctx) {
-					// one URL that does not answer through a member is not the member down
+				if testResult.err != nil && !roundEnded(b.ctx) && !serverNotReached(detour, testResult.err) {
+					// one URL that does not answer through a member is not the member down; a
+					// member whose own server was not reached is (urltest_dead.go)
 					if retry := plan.retryLink(b.history, tag); retry != "" {
 						b.logger.Debug("outbound ", tag, " did not answer ", plan.links[0], ": ", testResult.err, "; trying ", retry)
 						testResult.delay, testResult.err = testOutbound(b.ctx, b.outbound, retry, detour)
@@ -923,21 +1010,17 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, plan probePlan, interv
 				// a test the Clash API asked for (plan.keep 0) leaves a member whose delay is the
 				// median of the rounds as it is: one test with the URL of the client is no round
 				byClient := plan.keep == 0 && b.history.URLTestSmoothed(tag)
-				owner := b.owner
+				owner := b.group
 				if owner != nil {
 					if roundEnded(b.ctx) || owner.ctx.Err() != nil || owner.networkChangedSince(started) || (testResult.err != nil && owner.networkPaused()) {
 						return nil, nil
 					}
 					if testResult.err != nil && localNetworkError(testResult.err) {
-						owner.afterLocalFailure(tag, func() { owner.deleteHistory(tag); owner.recoveryFailed(tag); owner.requestUpdateCheck() })
+						owner.afterLocalFailure(tag, func() {
+							owner.memberDown(tag, time.Now())
+							owner.requestUpdateCheck()
+						})
 						return nil, nil
-					}
-					if owner.fallbackRecovery != nil {
-						if testResult.err != nil {
-							owner.recoveryFailed(tag)
-						} else {
-							owner.fallbackRecovery.answered(tag, time.Now(), owner.interval)
-						}
 					}
 				}
 				if testResult.err != nil {
@@ -945,11 +1028,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, plan probePlan, interv
 						return nil, nil
 					}
 					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
-					if owner != nil {
-						owner.deleteHistory(tag)
-					} else {
-						b.history.StoreURLTestFailure(tag, time.Now())
-					}
+					b.down(tag, time.Now())
 				} else if byClient {
 					b.access.Lock()
 					b.result[tag] = testResult.delay
@@ -962,17 +1041,15 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, plan probePlan, interv
 					}
 					delay := testResult.delay
 					if plan.keep > 0 {
-						delay = b.history.StoreURLTestSample(tag, plan.round, plan.keep, delay)
+						delay = b.history.StoreURLTestSample(tag, plan.round, plan.keep, delay, time.Now())
 						b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms, the median of the last ", plan.keep, " rounds ", delay, "ms")
 					} else {
 						b.logger.Debug("outbound ", tag, " available: ", delay, "ms")
 					}
-					history := &adapter.URLTestHistory{Time: time.Now(), Delay: delay}
-					if owner != nil {
-						owner.storeHistory(tag, history)
-					} else {
-						b.history.StoreURLTestHistory(tag, history)
-					}
+					b.up(tag, &adapter.URLTestHistory{
+						Time:  time.Now(),
+						Delay: delay,
+					})
 					testResult.delay = delay
 					b.access.Lock()
 					b.result[tag] = testResult.delay
@@ -982,6 +1059,24 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, plan probePlan, interv
 			})
 		}
 	}
+}
+
+// down and up write what a test of the round found of a member: through the group of the
+// round, when it has one.
+func (b *urlTestBatch) down(tag string, at time.Time) {
+	if b.group != nil {
+		b.group.memberDown(tag, at)
+		return
+	}
+	b.history.StoreURLTestFailure(tag, at)
+}
+
+func (b *urlTestBatch) up(tag string, result *adapter.URLTestHistory) {
+	if b.group != nil {
+		b.group.memberUp(tag, result)
+		return
+	}
+	b.history.StoreURLTestHistory(tag, result)
 }
 
 func (g *URLTestGroup) performUpdateCheck() {
@@ -1017,6 +1112,9 @@ func (g *URLTestGroup) updateSelection() {
 				updated = true
 				if g.isFallback(outbound) {
 					g.logger.Warn("switched from outbound ", current.Tag(), " to fallback ", outbound.Tag())
+					if !g.isFallback(current) {
+						g.fellFrom(current)
+					}
 				} else {
 					g.logger.Warn("switched from outbound ", current.Tag(), " to ", outbound.Tag())
 				}
@@ -1047,6 +1145,7 @@ func (g *URLTestGroup) updateSelection() {
 	}
 	g.retryBlock()
 	g.closeUnanswered()
+	g.closeSilent()
 }
 
 // blockRetryFirst is how soon a round follows a selection that left a block fallback chosen

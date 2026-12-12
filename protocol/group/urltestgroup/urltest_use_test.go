@@ -132,10 +132,7 @@ func (s *reserveStand) waitProbes(t *testing.T) {
 	group := s.reserve.group
 	require.Eventually(t, func() bool {
 		running := group.lossRunning.Load() || group.updatePending.Load()
-		group.switchProbes.Range(func(tag, _ any) bool {
-			running = true
-			return false
-		})
+		running = running || anySwitchProbe(group)
 		return !running
 	}, 20*time.Second, 10*time.Millisecond)
 }
@@ -172,12 +169,14 @@ func TestFallbackGroupProbedInUse(t *testing.T) {
 			require.NotNil(t, reserve.history.LoadURLTestHistory("c"))
 			require.False(t, reserve.inUse())
 			s.loss.requireNoProbe(t, "the servers of an idle fallback were probed")
-			// its choice goes by the URL tests, at once
+			// its choice goes by the URL tests, at once, once the delays of the rounds are
+			// forgotten: the member in use is compared by the least of them
+			forgetRounds(reserve, "b", "c")
 			for _, fast := range []string{"c", "b"} {
 				setResult(reserve, "b", 500)
 				setResult(reserve, "c", 500)
 				setResult(reserve, fast, 10)
-				reserve.performUpdateCheck()
+				settle(t, reserve)
 				require.Equal(t, fast, s.reserve.Now())
 			}
 			s.loss.requireNoProbe(t, "an idle fallback probed before a switch")
@@ -222,15 +221,17 @@ func TestFallbackGroupSwitchProbe(t *testing.T) {
 	reserve := s.reserve.group
 	reserve.loss.interval = defaultLossInterval // one probe before a switch is enough for it
 	s.round(t)
+	// the member in use is compared by the least delay of its rounds
+	forgetRounds(reserve, "b", "c")
 	setResult(reserve, "b", 10)
 	setResult(reserve, "c", 500)
-	reserve.performUpdateCheck()
+	settle(t, reserve)
 	require.Equal(t, "b", s.reserve.Now())
 	reserve.lossRunning.Store(true) // no periodic probe: the one before the switch is what is looked at
 	reserve.used()
 	setResult(reserve, "b", 500)
 	setResult(reserve, "c", 10)
-	reserve.performUpdateCheck()
+	settle(t, reserve)
 	require.Equal(t, "b", s.reserve.Now(), "the member in use stays while the probe runs")
 	waitChoice(t, reserve, "c")
 	_, large := s.loss.probes()
@@ -318,10 +319,10 @@ func TestLossModeFallbackNotProbedBeforeSwitch(t *testing.T) {
 	group.downloadLink = full.URL
 	group.used()
 	// a was taken frozen, as the last resort, and has passed a URL test since
-	group.setFrozen("a", time.Now().Add(-time.Minute))
+	group.setFrozen("a", time.Now().Add(-time.Minute), false)
 	tcp, _ := selectedTags(group)
 	require.Equal(t, "a", tcp)
-	group.performUpdateCheck()
+	settle(t, group)
 	tcp, _ = selectedTags(group)
 	require.Equal(t, "f", tcp, "a download through a stopped: the fallback at once")
 	loss.requireNoProbe(t, "a fallback was probed before the switch to it")

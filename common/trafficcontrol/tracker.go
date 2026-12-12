@@ -29,6 +29,25 @@ type TrackerMetadata struct {
 	OutboundType string
 	// nil but for the TCP connections (podkop-engine)
 	stamp *detectStamp
+	// lastPacket is when a packet connection last received something, on detectClock; nil but
+	// for the packet connections (podkop-engine)
+	lastPacket *atomic.Int64
+}
+
+// LastDownload returns when the connection last received something from its outbound, the time
+// it was made when it never did (podkop-engine); CreatedAt too for a flow that is not counted.
+func (m *TrackerMetadata) LastDownload() time.Time {
+	var last int64
+	switch {
+	case m.stamp != nil:
+		last = m.stamp.lastDownAt.Load()
+	case m.lastPacket != nil:
+		last = m.lastPacket.Load()
+	}
+	if last == 0 {
+		return m.CreatedAt
+	}
+	return time.Now().Add(time.Duration(last - detectClock()))
 }
 
 // PendingSince returns since when the client of the connection has been waiting for the server
@@ -126,11 +145,19 @@ func (m *Manager) RoutedConnection(ctx context.Context, conn net.Conn, metadata 
 func (m *Manager) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
 	upload := new(atomic.Int64)
 	download := new(atomic.Int64)
+	// when it last received something (podkop-engine, LastDownload)
+	lastPacket := new(atomic.Int64)
+	countUpload := func(n int64) { upload.Add(n) }
+	countDownload := func(n int64) {
+		lastPacket.Store(detectClock())
+		download.Add(n)
+	}
 	tracker := &packetConnTracker{
-		PacketConn: bufio.NewInt64CounterPacketConn(conn, []*atomic.Int64{upload}, nil, []*atomic.Int64{download}, nil),
+		PacketConn: bufio.NewCounterPacketConn(conn, []N.CountFunc{countUpload}, []N.CountFunc{countDownload}),
 		metadata:   m.newTrackerMetadata(metadata, matchedRule, matchOutbound, upload, download),
 		manager:    m,
 	}
+	tracker.metadata.lastPacket = lastPacket
 	m.join(tracker)
 	return tracker
 }
@@ -179,10 +206,20 @@ type connTracker struct {
 	metadata  TrackerMetadata
 	manager   *Manager
 	remoteEOF atomic.Bool
+	// ended: kept in BandEnds as given up by its client (Manager.givenUp)
+	ended atomic.Bool
 }
 
 func (t *connTracker) MarkRemoteEOF() {
 	t.remoteEOF.Store(true)
+}
+
+var _ adapter.LocalEOFMarker = (*connTracker)(nil)
+
+// MarkLocalEOF: the client ended the stream first. When the end of the server does not follow,
+// the client gave the connection up (Manager.givenUp).
+func (t *connTracker) MarkLocalEOF() {
+	time.AfterFunc(detectCutWait, func() { t.manager.givenUp(t) })
 }
 
 func (t *connTracker) Metadata() *TrackerMetadata {
