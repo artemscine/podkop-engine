@@ -92,7 +92,7 @@ func (c *initialFlood) SetReadDeadline(time.Time) error { return nil }
 func (c *initialFlood) LocalAddr() net.Addr { return &net.UDPAddr{} }
 
 // A client whose QUIC Initials never complete a ClientHello does not keep the sniff reading
-// and holding its packets: it ends after maxSniffPackets, with an error that later sniffs
+// and holding its packets: it ends after maxSniffPacketBuffers, with an error that later sniffs
 // do not resume from.
 func TestSniffPacketsBounded(t *testing.T) {
 	router := &Router{logger: log.NewNOPFactory().NewLogger("router")}
@@ -101,8 +101,8 @@ func TestSniffPacketsBounded(t *testing.T) {
 	var metadata adapter.InboundContext
 	_, packetBuffers, fatalErr := router.actionSniff(context.Background(), &metadata, action, nil, conn, nil, nil)
 	require.NoError(t, fatalErr)
-	require.Len(t, packetBuffers, maxSniffPackets)
-	require.Equal(t, maxSniffPackets, conn.reads)
+	require.Len(t, packetBuffers, maxSniffPacketBuffers)
+	require.Equal(t, maxSniffPacketBuffers, conn.reads)
 	require.Error(t, metadata.SniffError)
 	require.NotErrorIs(t, metadata.SniffError, sniff.ErrNeedMoreData)
 	N.ReleaseMultiPacketBuffer(packetBuffers)

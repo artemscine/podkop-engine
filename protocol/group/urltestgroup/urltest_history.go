@@ -12,20 +12,29 @@ import (
 // chooses by its own check, not the URL of the group above it.
 // A selector is tested by the group containing it and uses that group's store.
 func MemberHistory(history *urltest.HistoryStorage, member adapter.Outbound, network string) *adapter.URLTestHistory {
+	store, tag := memberStore(history, member, network)
+	if store == nil {
+		return nil
+	}
+	return store.LoadURLTestHistory(tag)
+}
+
+// Selection and failure handling must read the same group's check for the same leaf.
+func memberStore(history *urltest.HistoryStorage, member adapter.Outbound, network string) (*urltest.HistoryStorage, string) {
 	for member != nil {
 		if nested, ok := member.(*URLTest); ok {
 			if nested.group == nil {
-				return nil
+				return nil, ""
 			}
-			return nested.group.memberHistory(nested.Selected(network), network)
+			history = nested.group.history
 		}
 		if nested, ok := member.(adapter.OutboundGroup); ok {
 			member = nested.Selected(network)
 			continue
 		}
-		return history.LoadURLTestHistory(member.Tag())
+		return history, member.Tag()
 	}
-	return nil
+	return nil, ""
 }
 
 func (g *URLTestGroup) memberHistory(member adapter.Outbound, network string) *adapter.URLTestHistory {

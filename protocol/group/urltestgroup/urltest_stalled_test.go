@@ -10,6 +10,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	C "github.com/sagernet/sing-box/constant"
+	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
 )
@@ -24,7 +25,9 @@ func trackedFlow(t *testing.T, flows *trafficcontrol.Manager, member adapter.Out
 		far.Close()
 	})
 	go io.Copy(io.Discard, far)
-	conn := flows.RoutedConnection(context.Background(), near, adapter.InboundContext{OutboundChain: []adapter.Outbound{member}}, nil, member)
+	// routed through the group under test (testGroupTag), which took it through member
+	chain := []adapter.Outbound{chainOutbound{tag: testGroupTag}, member}
+	conn := flows.RoutedConnection(context.Background(), near, adapter.InboundContext{Network: N.NetworkTCP, OutboundChain: chain}, nil, chain[0])
 	if received > 0 {
 		_, err := conn.Write(make([]byte, received))
 		require.NoError(t, err)

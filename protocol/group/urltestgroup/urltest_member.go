@@ -47,8 +47,9 @@ type memberState struct {
 	// (urltest_dead.go); under deadAccess
 	deadRounds int
 	deadUntil  time.Time
-	// the failure after which its silent connections were closed (closeSilent)
-	silentClosed stamp
+	// The last failure handled by closeSilent, by direct member and network.
+	// A nested group can use different leaves for TCP and UDP.
+	silentClosedTCP, silentClosedUDP stamp
 	// the loss probe before a switch to it (urltest_loss.go): since when one runs, and when
 	// the last one began
 	switchProbe  stamp

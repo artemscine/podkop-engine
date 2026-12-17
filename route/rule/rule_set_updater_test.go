@@ -11,6 +11,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/logger"
 
 	"github.com/stretchr/testify/require"
 )
@@ -41,7 +42,7 @@ func TestRuleSetUpdaterUpdateNow(t *testing.T) {
 		set.lastUpdated = time.Now()
 		sets[index] = set
 	}
-	updater := NewRuleSetUpdater(ctx, sets)
+	updater := NewRuleSetUpdater(ctx, logger.NOP(), sets)
 	updater.Start()
 
 	time.Sleep(100 * time.Millisecond)
@@ -65,7 +66,7 @@ func TestRuleSetUpdaterUpdateNow(t *testing.T) {
 
 // With no remote rule-set there is no updater, and nothing to wait for.
 func TestRuleSetUpdaterWithoutRemoteRuleSets(t *testing.T) {
-	require.Nil(t, NewRuleSetUpdater(context.Background(), nil))
+	require.Nil(t, NewRuleSetUpdater(context.Background(), logger.NOP(), nil))
 }
 
 // Rule-sets due together are downloaded together, ruleSetUpdateConcurrency at a time: six
@@ -96,7 +97,7 @@ func TestRuleSetUpdaterConcurrent(t *testing.T) {
 		set.lastUpdated = time.Now()
 		sets[index] = set
 	}
-	updater := NewRuleSetUpdater(ctx, sets)
+	updater := NewRuleSetUpdater(ctx, logger.NOP(), sets)
 	updater.Start()
 	defer updater.Close()
 	started := time.Now()
@@ -148,7 +149,7 @@ func TestRuleSetUpdaterBigOneAtATime(t *testing.T) {
 		}
 		sets = append(sets, set)
 	}
-	updater := NewRuleSetUpdater(ctx, sets)
+	updater := NewRuleSetUpdater(ctx, logger.NOP(), sets)
 	updater.Start()
 	defer updater.Close()
 	summary, err := updater.UpdateNow(ctx)

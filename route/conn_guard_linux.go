@@ -5,8 +5,10 @@ package route
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"strconv"
+	"syscall"
 )
 
 // guardFloor is the memory the guard keeps free: half of the kernel's own reserve
@@ -37,10 +39,25 @@ func startGuard(g *connGuard) func() {
 	g.floor = guardFloor(nthField("/proc/sys/vm/min_free_kbytes", 0)*1024, total)
 	tcpPressure := nthField("/proc/sys/net/ipv4/tcp_mem", 1)
 	udpPressure := nthField("/proc/sys/net/ipv4/udp_mem", 1)
+	// the two files are kept open and read again in place (procFile); when they cannot be, they
+	// are read whole at each reading
+	readMeminfo := func() []byte { content, _ := os.ReadFile("/proc/meminfo"); return content }
+	readSockstat := func() []byte { content, _ := os.ReadFile("/proc/net/sockstat"); return content }
+	meminfo, sockstat := openProcFile("/proc/meminfo"), openProcFile("/proc/net/sockstat")
+	if meminfo != nil && sockstat != nil {
+		readMeminfo, readSockstat = meminfo.read, sockstat.read
+		g.release = func() {
+			meminfo.close()
+			sockstat.close()
+		}
+	} else {
+		meminfo.close()
+		sockstat.close()
+	}
 	g.read = func() guardReading {
 		var reading guardReading
-		reading.available, reading.availableKnown = guardAvailable("/proc/meminfo")
-		tcp, udp := sockstatPages("/proc/net/sockstat")
+		reading.available, reading.availableKnown = availableOf(readMeminfo())
+		tcp, udp := sockstatOf(readSockstat())
 		// the mark the sockets come nearest to
 		if tcpPressure != 0 && (udpPressure == 0 || tcp*udpPressure >= udp*tcpPressure) {
 			reading.socketPages, reading.socketPressure = tcp, tcpPressure
@@ -54,6 +71,47 @@ func startGuard(g *connGuard) func() {
 	return cancel
 }
 
+// procFile is a file of /proc kept open and read again in place, from its start (pread at 0:
+// a file of seq_file starts again at offset 0): one system call a reading, instead of the
+// open, the stat, the reads and the close of os.ReadFile, and without the runtime's poller.
+type procFile struct {
+	fd  int
+	buf []byte
+}
+
+// openProcFile opens the file to be read again in place; nil when it cannot be opened.
+func openProcFile(path string) *procFile {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil
+	}
+	return &procFile{fd: fd, buf: make([]byte, 4096)}
+}
+
+// read is the whole file, nil when it cannot be read. The slice is the file's buffer: it holds
+// until the next read.
+func (f *procFile) read() []byte {
+	for {
+		n, err := syscall.Pread(f.fd, f.buf, 0)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil || n < 0 {
+			return nil
+		}
+		if n < len(f.buf) {
+			return f.buf[:n]
+		}
+		f.buf = make([]byte, 2*len(f.buf))
+	}
+}
+
+func (f *procFile) close() {
+	if f != nil {
+		syscall.Close(f.fd)
+	}
+}
+
 // guardAvailable is the memory the system can still give, in bytes, and whether it could be
 // read: MemAvailable of /proc/meminfo, of the whole system, also in a container with a memory
 // limit (see the known limits). sing's memory.Available returns 0 both when it cannot read and
@@ -64,7 +122,16 @@ func startGuard(g *connGuard) func() {
 // burst"). The kernel itself reports an estimate below nothing as 0 (si_mem_available in
 // mm/show_mem.c).
 func guardAvailable(meminfo string) (uint64, bool) {
-	available, found := field(meminfo, "MemAvailable:")
+	content, err := os.ReadFile(meminfo)
+	if err != nil {
+		return 0, false
+	}
+	return availableOf(content)
+}
+
+// availableOf is guardAvailable of the content of the file.
+func availableOf(meminfo []byte) (uint64, bool) {
+	available, found := fieldOf(meminfo, "MemAvailable:")
 	return available * 1024, found
 }
 
@@ -81,6 +148,11 @@ func field(path string, name string) (uint64, bool) {
 	if err != nil {
 		return 0, false
 	}
+	return fieldOf(content, name)
+}
+
+// fieldOf is the number after name in content, and whether content has it.
+func fieldOf(content []byte, name string) (uint64, bool) {
 	for _, line := range bytes.Split(content, []byte{'\n'}) {
 		fields := bytes.Fields(line)
 		if len(fields) >= 2 && string(fields[0]) == name {
@@ -112,6 +184,11 @@ func sockstatPages(path string) (tcp uint64, udp uint64) {
 	if err != nil {
 		return 0, 0
 	}
+	return sockstatOf(content)
+}
+
+// sockstatOf is sockstatPages of the content of the file.
+func sockstatOf(content []byte) (tcp uint64, udp uint64) {
 	for _, line := range bytes.Split(content, []byte{'\n'}) {
 		fields := bytes.Fields(line)
 		if len(fields) < 3 {

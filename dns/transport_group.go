@@ -59,6 +59,22 @@ import (
 // members answer never asks together; while a dead first member is not set aside yet (two
 // queries), each of those queries costs one copy for each member left.
 //
+// A caller with little time. A step that is not the last one takes no more than half of the
+// time the caller leaves; the other half is for the steps after it. A query of a device has
+// 10 s, and its first attempts keep their timeouts. The lookup of the name of a DNS server has
+// only what is left of the turn of that server: of an attempt of the group it is a member of
+// (3 s at most), or of its turn before the provider fallback (3.5 s, client_fallback.go). With
+// its whole timeout the first candidate took all of that: a group that resolves the names of
+// DNS servers and whose first member was silent never asked its second one, and the server by
+// name failed, twice, and was set aside for 30 s, though the second member had the address at
+// once (an OpenWrt container on a stand, lists of two and three servers: the server by name
+// answered from 25-38 s after a start, and a list with nothing else left answered nothing for
+// about 25 s). A member that gives no answer in such a shortened time has failed as after its
+// whole timeout, and the rest are asked together as after it: the caller cannot wait longer,
+// and a dead member that is set aside after two such lookups no longer costs each of them the
+// wait. The fallback of a single server splits the time of such a query the same way
+// (primaryTimeoutWithin).
+//
 // Set aside. A member that fails twice in a row is set aside, as a server of the fallback
 // is: queries that fail together (a closed connection they shared, a dead server they
 // waited for) count once, a second failure counting only for a query started after the
@@ -409,9 +425,12 @@ func (g *GroupTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 	)
 	for index, attempt := range plan.attempts {
 		member := attempt.member
-		attemptCtx, cancel := ctx, context.CancelFunc(func() {})
+		// timeout is what the member has now; attempt.timeout stays the time it has from a
+		// caller with time to spare, which is what a member cut by the caller is held to
+		attemptCtx, cancel, timeout := ctx, context.CancelFunc(func() {}), attempt.timeout
 		if index < len(plan.attempts)-1 || plan.net != nil {
-			attemptCtx, cancel = context.WithTimeout(ctx, attempt.timeout)
+			timeout = stepTimeout(ctx, timeout)
+			attemptCtx, cancel = context.WithTimeout(ctx, timeout)
 		}
 		startAt := time.Now()
 		response, err := member.transport.Exchange(attemptCtx, message)
@@ -448,8 +467,8 @@ func (g *GroupTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		g.failed(ctx, member, plan.epoch, startAt, err)
 		lastErr = E.Cause(err, "server ", member.tag)
 		g.logger.DebugContext(ctx, "server ", member.tag, " failed: ", err)
-		if rest := plan.attempts[index+1:]; len(rest) > 1 && elapsed >= attempt.timeout {
-			g.logger.DebugContext(ctx, "server ", member.tag, " gave no answer in ", attempt.timeout, ", asking the other ", len(rest), " together")
+		if rest := plan.attempts[index+1:]; len(rest) > 1 && elapsed >= timeout {
+			g.logger.DebugContext(ctx, "server ", member.tag, " gave no answer in ", timeout.Round(time.Millisecond), ", asking the other ", len(rest), " together")
 			response, reply, err := g.exchangeTogether(ctx, plan, rest, message, tried)
 			if response != nil {
 				return response, nil
@@ -509,7 +528,7 @@ func (g *GroupTransport) exchangeTogether(ctx context.Context, plan groupPlan, a
 		go func(attempt groupAttempt, message *mDNS.Msg) {
 			attemptCtx, attemptCancel := togetherCtx, context.CancelFunc(func() {})
 			if plan.net != nil {
-				attemptCtx, attemptCancel = context.WithTimeout(togetherCtx, attempt.timeout)
+				attemptCtx, attemptCancel = context.WithTimeout(togetherCtx, stepTimeout(togetherCtx, attempt.timeout))
 			}
 			startAt := time.Now()
 			response, err := attempt.member.transport.Exchange(attemptCtx, message)
@@ -623,6 +642,16 @@ func (g *GroupTransport) attemptTimeout(member *groupMember) time.Duration {
 		return g.timing.attemptMax
 	}
 	return min(max(member.smoothed*groupAttemptFactor, g.timing.attemptMin), g.timing.attemptMax)
+}
+
+// stepTimeout is the time of a step that is not the last one: the timeout of its attempt, and
+// no more than half of what the caller leaves ("A caller with little time" above).
+func stepTimeout(ctx context.Context, timeout time.Duration) time.Duration {
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		return timeout
+	}
+	return min(timeout, max(time.Until(deadline)/2, 0))
 }
 
 // refresh sends, in "fastest", a copy of a query the answerer answered to the healthy member

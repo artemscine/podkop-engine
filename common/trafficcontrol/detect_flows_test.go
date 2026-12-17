@@ -8,6 +8,8 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
 )
@@ -342,31 +344,118 @@ func TestDetectFlowsBandEnds(t *testing.T) {
 	require.Empty(t, told)
 }
 
-// CloseSilent closes the connections through an outbound that have received nothing since a
-// time, and leaves those that have, and those of other outbounds.
-func TestCloseSilent(t *testing.T) {
-	manager := NewManager()
-	silent := openFlow(t, manager, C.TypeVLESS, "s", 1000, 100)
-	never := openFlow(t, manager, C.TypeVLESS, "s", 0, 100)
-	other := openFlow(t, manager, C.TypeVLESS, "other", 1000, 100)
-	silent.metadata.stamp.downloaded()
-	other.metadata.stamp.downloaded()
-	time.Sleep(20 * time.Millisecond)
-	since := time.Now()
-	time.Sleep(20 * time.Millisecond)
-	active := openFlow(t, manager, C.TypeVLESS, "s", 1000, 100)
-	active.metadata.stamp.downloaded()
-	require.True(t, active.metadata.LastDownload().After(since))
-	require.False(t, silent.metadata.LastDownload().After(since))
-	// one made before the time that never received anything: as old as it is
-	require.Equal(t, never.metadata.CreatedAt, never.metadata.LastDownload())
-	require.Equal(t, 2, manager.CloseSilent("s", since))
-	var left []string
-	for _, connection := range manager.Connections() {
-		left = append(left, connection.Outbound)
+// openThrough makes an open connection of the network whose chain is the tags, from the outbound it
+// went out through to the one its rule named, as TrackerMetadata.Chain names them.
+func openThrough(t *testing.T, manager *Manager, network string, tags ...string) Tracker {
+	t.Helper()
+	chain := make([]adapter.Outbound, len(tags))
+	for i, tag := range tags {
+		chain[len(tags)-1-i] = &detectTestOutbound{outboundType: C.TypeVLESS, tag: tag}
 	}
-	require.ElementsMatch(t, []string{"s", "other"}, left)
-	require.Zero(t, manager.CloseSilent("s", since))
+	metadata := adapter.InboundContext{Network: network, OutboundChain: chain}
+	if network == N.NetworkUDP {
+		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		return manager.RoutedPacketConnection(context.Background(), bufio.NewPacketConn(conn), metadata, nil, chain[0]).(Tracker)
+	}
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+	})
+	return manager.RoutedConnection(context.Background(), client, metadata, nil, chain[0]).(Tracker)
+}
+
+// received marks the connection as having received something now.
+func received(tracker Tracker) {
+	metadata := tracker.Metadata()
+	if metadata.stamp != nil {
+		metadata.stamp.downloaded()
+	} else {
+		metadata.lastPacket.Store(detectClock())
+	}
+}
+
+func openIDs(manager *Manager) []string {
+	var ids []string
+	for _, connection := range manager.Connections() {
+		ids = append(ids, connection.ID.String())
+	}
+	return ids
+}
+
+func idsOf(trackers ...Tracker) []string {
+	ids := make([]string, len(trackers))
+	for i, tracker := range trackers {
+		ids[i] = tracker.Metadata().ID.String()
+	}
+	return ids
+}
+
+// CloseThrough finds the connections a group took through a member by the chain: the member is the
+// tag right before the group's, whether it is the outbound they went out through or a group of its
+// own; those of another group through the same server are not. Of the network asked, any when none.
+func TestCloseThroughChain(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		t.Run(network, func(t *testing.T) {
+			manager := NewManager()
+			direct := openThrough(t, manager, network, "s", "G", "rule")
+			nested := openThrough(t, manager, network, "s", "tier", "G", "rule")
+			nestedOther := openThrough(t, manager, network, "x", "tier", "G", "rule")
+			otherGroup := openThrough(t, manager, network, "s", "H", "rule")
+			otherMember := openThrough(t, manager, network, "y", "G", "rule")
+			pinned := openThrough(t, manager, network, "s", "rule")
+			// s is a member of G, not of the tier's group: through the tier the member is the tier
+			require.Equal(t, 1, manager.CloseThrough("G", []string{"s"}, "", time.Time{}))
+			require.ElementsMatch(t, idsOf(nested, nestedOther, otherGroup, otherMember, pinned), openIDs(manager))
+			require.Equal(t, 2, manager.CloseThrough("G", []string{"tier"}, network, time.Time{}))
+			require.ElementsMatch(t, idsOf(otherGroup, otherMember, pinned), openIDs(manager))
+			require.Zero(t, manager.CloseThrough("G", []string{"s", "tier"}, "", time.Time{}))
+			require.Equal(t, 1, manager.CloseThrough("G", []string{"s", "y"}, "", time.Time{}))
+			require.ElementsMatch(t, idsOf(otherGroup, pinned), openIDs(manager))
+			require.NotContains(t, openIDs(manager), idsOf(direct)[0])
+		})
+	}
+}
+
+// Of the network asked only.
+func TestCloseThroughNetwork(t *testing.T) {
+	manager := NewManager()
+	tcp := openThrough(t, manager, N.NetworkTCP, "s", "G")
+	udp := openThrough(t, manager, N.NetworkUDP, "s", "G")
+	require.Equal(t, 1, manager.CloseThrough("G", []string{"s"}, N.NetworkUDP, time.Time{}))
+	require.ElementsMatch(t, idsOf(tcp), openIDs(manager))
+	require.Equal(t, 1, manager.CloseThrough("G", []string{"s"}, N.NetworkTCP, time.Time{}))
+	require.Empty(t, openIDs(manager))
+	require.NotContains(t, openIDs(manager), idsOf(udp)[0])
+}
+
+// With a time, those that have received nothing since: TCP by its stamp, UDP by its last packet, and
+// one that never received anything as old as it is; without, all of them.
+func TestCloseThroughSilent(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		t.Run(network, func(t *testing.T) {
+			manager := NewManager()
+			silent := openThrough(t, manager, network, "s", "G")
+			never := openThrough(t, manager, network, "s", "G")
+			received(silent)
+			time.Sleep(20 * time.Millisecond)
+			since := time.Now()
+			time.Sleep(20 * time.Millisecond)
+			active := openThrough(t, manager, network, "s", "G")
+			received(active)
+			fresh := openThrough(t, manager, network, "s", "G")
+			require.True(t, active.Metadata().LastDownload().After(since))
+			require.False(t, silent.Metadata().LastDownload().After(since))
+			require.Equal(t, never.Metadata().CreatedAt, never.Metadata().LastDownload())
+			require.Equal(t, 2, manager.CloseThrough("G", []string{"s"}, "", since))
+			require.ElementsMatch(t, idsOf(active, fresh), openIDs(manager))
+			require.Zero(t, manager.CloseThrough("G", []string{"s"}, "", since))
+			require.Equal(t, 2, manager.CloseThrough("G", []string{"s"}, "", time.Time{}))
+			require.Empty(t, openIDs(manager))
+		})
+	}
 }
 
 // A connection whose client ended the stream first, and whose server does not end it within

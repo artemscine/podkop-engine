@@ -29,6 +29,10 @@ const ruleSetUpdateConcurrency = 5
 // ruleSetUpdateConcurrency rule-sets at a time; the next scheduled update of each is
 // counted from now.
 func (u *RuleSetUpdater) UpdateNow(ctx context.Context) (RuleSetUpdateSummary, error) {
+	if len(u.ruleSets) == 0 {
+		// local rule-sets only: the updater watches their files and runs no loop to ask
+		return RuleSetUpdateSummary{}, nil
+	}
 	reply := make(chan RuleSetUpdateSummary, 1)
 	select {
 	case u.requests <- reply:

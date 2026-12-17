@@ -29,7 +29,8 @@ import (
 // (lab/runs/2026-12-05-r31-wider, s6e). The process itself had grown by only 4 MB; what ran out
 // was the kernel's memory.
 //
-// What the guard does. Once a second it reads the memory the system can still give
+// What the guard does. Once a second, while it is awake (When the guard sleeps, below), it
+// reads the memory the system can still give
 // (guardAvailable: MemAvailable, with whether it could be read) and the memory of the TCP and
 // UDP sockets against the kernel's own mark of pressure (net.ipv4.tcp_mem, udp_mem). When the
 // memory falls below the floor (guardFloor: half of the kernel's reserve, which is 8 MB on
@@ -45,6 +46,24 @@ import (
 // of it again and the sockets are below seven eighths of the mark. What waits is what goes
 // first: a download that nobody reads, whose window of HTTP/2 or QUIC holds memory for as long
 // as it stays open, or a socket that an application left open.
+//
+// When the guard sleeps. Once no connection under the guard has carried a byte, and none has
+// come under it, for guardQuiet seconds, while no episode is open, the guard sleeps: it reads
+// the memory every guardRest instead of every second, and the first byte a connection carries,
+// or the first connection that comes, wakes it at once with a reading (conn_guard_sleep.go). A
+// router at rest paid for the reading every second with most of the wakeups of the process:
+// on an OpenWrt VM (mipsel, 128 MB, idle, Go 1.26.12) the process used 0.83% of a core and made
+// 5379 system calls a minute with the guard reading every second, 0.40% and 577 without the
+// guard, and 0.37% and 846 with the guard asleep; with one connection carrying a byte a minute,
+// 0.82% against 0.51% (lab/runs/2026-12-13-guard-idle, gi1). A burst that fills the memory
+// through connections under the guard wakes it with its first bytes: eight paused downloads
+// started at once after a minute at rest on the 128 MB x86 VM took the memory below the floor
+// 1-4 s after their start, and the guard read it short 1-2 s after the start, as a guard that
+// never slept did (gi3, three rounds each, no process killed). What the guard sees late is
+// memory taken by something else (a file written to a tmpfs, another program) while every
+// connection under it is quiet: up to guardRest later than a guard that never sleeps, as
+// upstream's oom-killer at rest (service/oomkiller/timer.go, 10 s). What it can do then is
+// close idle connections, which frees less than the other program takes.
 //
 // When the guard closes again. After a tick that closed connections, the guard closes more
 // only when the memory the system can still give is below half the floor (4 MB on OpenWrt from
@@ -265,8 +284,12 @@ type guardedConn struct {
 
 // touch is what the inbound end counts as it takes bytes from the device.
 func (c *guardedConn) touch(int64) {
+	if guardSleeping.Load() {
+		guardWakeUp()
+	}
 	if now := guardClock.Load(); c.last.Load() != now {
 		c.last.Store(now)
+		guardActive.Store(now)
 	}
 }
 
@@ -305,6 +328,8 @@ type connGuard struct {
 	// free, from the memory of the system (guardFloor)
 	read  func() guardReading
 	floor uint64
+	// release closes what read keeps open, when the guard ends; nil when it keeps nothing
+	release func()
 	// an episode of shortage: when it began, what it closed and how many of those it reset
 	shedding   bool
 	since      time.Time
@@ -341,7 +366,11 @@ func (g *connGuard) trackPacket(conn N.PacketConn, remote io.Closer, onClose N.C
 }
 
 func (g *connGuard) add(inbound, outbound io.Closer, packet bool) *guardedConn {
+	if guardSleeping.Load() {
+		guardWakeUp()
+	}
 	now := guardClock.Load()
+	guardActive.Store(now)
 	record := &guardedConn{inbound: inbound, outbound: outbound, started: now, packet: packet}
 	record.last.Store(now)
 	g.access.Lock()
@@ -363,16 +392,44 @@ func (g *connGuard) count() int {
 	return len(g.conns)
 }
 
-// run reads the system every tick until ctx ends; on a platform the guard cannot read it
-// is not started (startGuard).
+// run reads the system every tick until ctx ends, and sleeps while the connections under the
+// guard are quiet (When the guard sleeps); on a platform the guard cannot read it is not
+// started (startGuard).
 func (g *connGuard) run(ctx context.Context) {
+	if g.release != nil {
+		defer g.release()
+	}
+	done := ctx.Done()
 	ticker := time.NewTicker(guardTick)
 	defer ticker.Stop()
+	guardActive.Store(guardClock.Load())
 	for {
 		select {
-		case <-ctx.Done():
+		case <-done:
 			return
 		case now := <-ticker.C:
+			guardClock.Store(now.Unix())
+			g.tick(now)
+			if g.shedding || now.Unix()-guardActive.Load() < guardQuiet {
+				continue
+			}
+			// a wake that came after an earlier sleep had ended is dropped
+			select {
+			case <-guardWake:
+			default:
+			}
+			guardSleeping.Store(true)
+			// a byte that came between the test and the store did not wake it
+			if now.Unix()-guardActive.Load() < guardQuiet {
+				guardSleeping.Store(false)
+				continue
+			}
+			ticker.Stop()
+			if !g.sleep(done) {
+				return
+			}
+			ticker.Reset(guardTick)
+			now = time.Now()
 			guardClock.Store(now.Unix())
 			g.tick(now)
 		}

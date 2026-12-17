@@ -31,6 +31,8 @@ import (
 	"github.com/sagernet/sing/common/uot"
 )
 
+const maxSniffPacketBuffers = 16
+
 var defaultPacketSniffers = []sniff.PacketSniffer{
 	sniff.DomainNameQuery,
 	sniff.QUICClientHello,
@@ -818,14 +820,6 @@ match:
 	return
 }
 
-// maxSniffPackets bounds the packets a UDP sniff reads and holds. A client that keeps
-// sending packets the sniffer needs more of (QUIC Initials whose CRYPTO frames never
-// complete a ClientHello) would keep it reading, each packet held in a buffer of its own,
-// for as long as every one comes within the timeout. A ClientHello takes few packets:
-// QUIC pads every client Initial to 1200 bytes (RFC 9000, section 14.1), and the largest
-// ClientHellos browsers send, with a post-quantum key share, take two.
-const maxSniffPackets = 16
-
 // A sniffer that panics on what a client sends panics for every such connection. The stack
 // is logged for the first one and then once per snifferPanicLogInterval, with the number
 // of panics in between; those are left to the debug level.
@@ -928,6 +922,9 @@ func (r *Router) actionSniff(
 			r.logger.DebugContext(ctx, "packet sniff skipped due to previous error: ", metadata.SniffError)
 			return
 		}
+		defer func() {
+			metadata.SniffContext = nil
+		}()
 		quicMoreData := func() bool {
 			return slices.Equal(metadata.SnifferNames, action.SnifferNames) && errors.Is(metadata.SniffError, sniff.ErrNeedMoreData)
 		}
@@ -937,6 +934,11 @@ func (r *Router) actionSniff(
 		} else {
 			packetSniffers = defaultPacketSniffers
 		}
+		sniffTimeout := C.ReadPayloadTimeout
+		if action.Timeout > 0 {
+			sniffTimeout = action.Timeout
+		}
+		deadline := time.Now().Add(sniffTimeout)
 		var err error
 		for _, packetBuffer := range inputPacketBuffers {
 			if quicMoreData() {
@@ -962,23 +964,14 @@ func (r *Router) actionSniff(
 			}
 			goto finally
 		}
-		for {
-			if len(inputPacketBuffers)+len(packetBuffers) >= maxSniffPackets {
-				err = E.New("no sniff result in ", maxSniffPackets, " packets")
-				metadata.SniffError = err
-				goto finally
-			}
+		for len(inputPacketBuffers)+len(packetBuffers) < maxSniffPacketBuffers {
 			var (
 				sniffBuffer = buf.NewPacket()
 				destination M.Socksaddr
 				done        = make(chan struct{})
 			)
 			go func() {
-				sniffTimeout := C.ReadPayloadTimeout
-				if action.Timeout > 0 {
-					sniffTimeout = action.Timeout
-				}
-				inputPacketConn.SetReadDeadline(time.Now().Add(sniffTimeout))
+				inputPacketConn.SetReadDeadline(deadline)
 				destination, err = inputPacketConn.ReadPacket(sniffBuffer)
 				inputPacketConn.SetReadDeadline(time.Time{})
 				close(done)
@@ -1027,6 +1020,14 @@ func (r *Router) actionSniff(
 			}
 			goto finally
 		}
+		// The cap reached (upstream's maxSniffPacketBuffers) with the ClientHello still
+		// incomplete: QUIC Initials whose CRYPTO frames never complete one. A ClientHello takes
+		// few packets: QUIC pads every client Initial to 1200 bytes (RFC 9000, section 14.1), and
+		// the largest ClientHellos browsers send, with a post-quantum key share, take two. The
+		// error is one of its own, which a later sniff does not resume from as it does from
+		// ErrNeedMoreData.
+		err = E.New("no sniff result in ", maxSniffPacketBuffers, " packets")
+		metadata.SniffError = err
 	finally:
 		r.logSnifferPanic(ctx, err)
 		if err == nil {

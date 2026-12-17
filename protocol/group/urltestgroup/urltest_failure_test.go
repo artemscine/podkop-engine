@@ -40,6 +40,7 @@ func newTestURLTest(t *testing.T, link string, members ...*testMember) (*URLTest
 	for i, member := range members {
 		group.history.StoreURLTestHistory(member.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: uint16(10 + 100*i)})
 	}
+	group.tag = testGroupTag
 	settle(t, group)
 	require.Equal(t, members[0].Tag(), group.selectedOutboundTCP.Load().Tag())
 	return &URLTest{group: group, logger: log.NewNOPFactory().NewLogger("urltest")}, group

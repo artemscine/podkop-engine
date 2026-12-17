@@ -48,10 +48,7 @@ import (
 // its whole time limit, while the ends it could not judge stayed in the window.
 //
 // And when the group has left a member that stopped answering, what is still open through
-// it and has received nothing since is closed (closeSilent): those connections would hang
-// until their own timeouts, some 15 minutes for TCP, and for as long as the device sends for
-// UDP, while the applications reconnect through the new member at once. A connection that
-// still receives is left alone: where only new connections are blocked, the old ones work.
+// it and has received nothing since is closed (closeSilent, urltest_close.go).
 
 const (
 	stalledUpload    int64 = 64 << 10
@@ -229,39 +226,4 @@ func (g *URLTestGroup) checkStalledMember(tag string, member adapter.Outbound) {
 		result, done := g.history.LoadDownloadResult(tag)
 		return done && result.At.After(now)
 	})
-}
-
-// closeSilent closes what is still open through the members the group has left after they
-// lost their test result, and that has received nothing since they stopped answering. Once
-// for each time a member is found down. When every member is down the selection stays, and
-// so do its connections.
-func (g *URLTestGroup) closeSilent() {
-	if g.flows == nil {
-		return
-	}
-	selectedTCP, selectedUDP := g.selectedOutboundTCP.Load(), g.selectedOutboundUDP.Load()
-	for _, member := range g.members {
-		if member == selectedTCP || member == selectedUDP || !watchResponses(member) {
-			continue
-		}
-		tag := group.RealTag(member, N.NetworkTCP)
-		if g.alive(tag) {
-			continue
-		}
-		failedAt, failed := g.history.LoadURLTestFailure(tag)
-		if !failed {
-			continue
-		}
-		state := g.state(tag)
-		if handled, done := state.silentClosed.load(); done && !failedAt.After(handled) {
-			continue
-		}
-		state.silentClosed.store(failedAt)
-		go func() {
-			// a close may wait: not under the lock of the selection
-			if closed := g.flows.CloseSilent(tag, failedAt.Add(-g.stalled.margin)); closed > 0 {
-				g.logger.Info("outbound ", tag, " is down: closed ", closed, " connections through it that have received nothing since")
-			}
-		}()
-	}
 }

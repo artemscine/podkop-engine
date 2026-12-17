@@ -11,6 +11,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/logger"
 
 	"github.com/stretchr/testify/require"
 )
@@ -57,7 +58,7 @@ func startTestUpdater(t *testing.T, url string, lastUpdated time.Time, first, mo
 	set.updateInterval = time.Hour
 	set.lastUpdated = lastUpdated
 	set.startedEmpty = lastUpdated.IsZero()
-	updater := NewRuleSetUpdater(ctx, []adapter.RuleSet{set})
+	updater := NewRuleSetUpdater(ctx, logger.NOP(), []adapter.RuleSet{set})
 	updater.times.retryFirst, updater.times.retryMost, updater.times.longestSleep = first, most, sleep
 	if now != nil {
 		updater.times.now = now

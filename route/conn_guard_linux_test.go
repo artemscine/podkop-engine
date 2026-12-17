@@ -47,3 +47,43 @@ func TestGuardReadsTheMemory(t *testing.T) {
 	write("MemTotal:         107756 kB\nMemFree:            3020 kB\nMemAvailable:      14940 kB\n")
 	expect(14940<<10, true, "MemAvailable")
 }
+
+// A file kept open is read again from its start, whole, as it is now.
+func TestGuardProcFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meminfo")
+	require.NoError(t, os.WriteFile(path, []byte("MemTotal:         107756 kB\nMemAvailable:      14940 kB\n"), 0o644))
+	file := openProcFile(path)
+	require.NotNil(t, file)
+	defer file.close()
+	available, known := availableOf(file.read())
+	require.True(t, known)
+	require.EqualValues(t, 14940*1024, available)
+	require.NoError(t, os.WriteFile(path, []byte("MemTotal:         107756 kB\nMemAvailable:       2048 kB\n"), 0o644))
+	available, _ = availableOf(file.read())
+	require.EqualValues(t, 2048*1024, available, "read again in place")
+	long := make([]byte, 0, 10000)
+	for len(long) < 9000 {
+		long = append(long, "Filler:            1 kB\n"...)
+	}
+	long = append(long, "MemAvailable:        512 kB\n"...)
+	require.NoError(t, os.WriteFile(path, long, 0o644))
+	available, _ = availableOf(file.read())
+	require.EqualValues(t, 512*1024, available, "longer than the buffer")
+	require.Nil(t, openProcFile(filepath.Join(t.TempDir(), "none")))
+
+	// the kernel's own files (seq_file) start again at offset 0
+	for _, kernel := range []string{"/proc/meminfo", "/proc/net/sockstat"} {
+		file := openProcFile(kernel)
+		require.NotNil(t, file, kernel)
+		first, second := string(file.read()), string(file.read())
+		file.close()
+		require.NotEmpty(t, first, kernel)
+		require.NotEmpty(t, second, kernel)
+	}
+	meminfo := openProcFile("/proc/meminfo")
+	defer meminfo.close()
+	for range 3 {
+		_, known := availableOf(meminfo.read())
+		require.True(t, known)
+	}
+}

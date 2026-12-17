@@ -168,6 +168,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		group.fallbackRecovery = newFallbackRecovery(s.recoveryOptions)
 		group.fallbackFastest = s.fallbackFastest
+		group.tag = s.Tag()
 		group.links = s.links
 		group.udpServers = s.udpServers
 		group.mode, group.loss = s.mode, s.loss
@@ -440,6 +441,11 @@ type URLTestGroup struct {
 	flows       *trafficcontrol.Manager
 	flowsRemove func()
 	stalled     stalledWatch
+	// the tag of the group, by which the records name the connections it took (urltest_close.go),
+	// and when the choice for TCP and for UDP came up the order of the group while what is open
+	// through the fallbacks after it is not closed yet (under updateAccess)
+	tag                      string
+	returnedTCP, returnedUDP time.Time
 	// the tests of the outbounds while the choice is a fallback because none answers
 	// (urltest_fallen.go)
 	fallen fallenWatch
@@ -752,7 +758,10 @@ func (g *URLTestGroup) isFallback(detour adapter.Outbound) bool {
 }
 
 // loopCheck runs a round an interval, and one at once for a group that was idle, until it is idle
-// again.
+// again: no connection for idle_timeout, and none open (podkop-engine). A connection that lasts,
+// a tunnel's UDP flow above all, touches the group once, when it is made: alone, it let the group
+// fall idle after idle_timeout, and nothing tested its members then. A member that died under it
+// was never left, nor was a fallback it was on when the outbounds came back (urltest_close.go).
 func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{}, idle bool) {
 	if idle {
 		g.CheckOutbounds(g.ctx, false)
@@ -763,7 +772,7 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{},
 			return
 		case <-ticker.C:
 		}
-		if time.Since(g.lastActive.Load()) > g.idleTimeout {
+		if time.Since(g.lastActive.Load()) > g.idleTimeout && !g.carrying() {
 			g.access.Lock()
 			if g.ticker == ticker {
 				g.ticker.Stop()
@@ -1110,6 +1119,7 @@ func (g *URLTestGroup) updateSelection() {
 		if current := g.selectedOutboundTCP.Load(); current == nil || (exists && outbound != current) {
 			if current != nil {
 				updated = true
+				g.noteReturn(&g.returnedTCP, current, outbound)
 				if g.isFallback(outbound) {
 					g.logger.Warn("switched from outbound ", current.Tag(), " to fallback ", outbound.Tag())
 					if !g.isFallback(current) {
@@ -1127,6 +1137,7 @@ func (g *URLTestGroup) updateSelection() {
 		if current := g.selectedOutboundUDP.Load(); current == nil || (exists && outbound != current) {
 			if current != nil {
 				updated = true
+				g.noteReturn(&g.returnedUDP, current, outbound)
 			}
 			g.selectedOutboundUDP.Store(outbound)
 			selected = true
@@ -1146,6 +1157,7 @@ func (g *URLTestGroup) updateSelection() {
 	g.retryBlock()
 	g.closeUnanswered()
 	g.closeSilent()
+	g.closeReturned()
 }
 
 // blockRetryFirst is how soon a round follows a selection that left a block fallback chosen
@@ -1184,7 +1196,7 @@ func (g *URLTestGroup) retryBlock() {
 		}
 		// an idle group is tested again when a dial comes (Touch), a paused network when it
 		// is back (watchPause); the retries then start over from the first delay
-		resting := g.closed.Load() || g.ctx.Err() != nil || g.networkPaused() || time.Since(g.lastActive.Load()) > g.idleTimeout
+		resting := g.closed.Load() || g.ctx.Err() != nil || g.networkPaused() || (time.Since(g.lastActive.Load()) > g.idleTimeout && !g.carrying())
 		if resting {
 			g.blockRetry = 0
 		}

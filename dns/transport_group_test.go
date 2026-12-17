@@ -541,7 +541,9 @@ func TestGroupRcodes(t *testing.T) {
 }
 
 // A caller that gives up gets its error at once and nothing is counted; a member cut by the
-// caller's deadline before its time counts nothing either, one that had all of it fails.
+// caller's deadline before its time counts nothing either, one that had all of it fails. The
+// deadline cuts only the last step: a step before it has half of what the caller leaves
+// (TestGroupCallerShortOfTime).
 func TestGroupCallerCancel(t *testing.T) {
 	t.Parallel()
 	silent, second := newGroupTestMember("silent", groupTestSilent), newGroupTestMember("second", groupTestAnswer(2, 0))
@@ -553,23 +555,28 @@ func TestGroupCallerCancel(t *testing.T) {
 	if err == nil || time.Since(startAt) > 200*time.Millisecond {
 		t.Fatalf("canceled query returned %v after %v", err, time.Since(startAt))
 	}
+	if state := group.testMember("silent"); state.Failures != 0 || state.SetAside {
+		t.Fatalf("silent %+v after a query its caller gave up", state)
+	}
+	if second.asked() != 0 {
+		t.Fatal("the second was asked for a query given up")
+	}
+
+	// the last step has the caller's whole deadline: cut by it before the timeout of an
+	// attempt, the member counts nothing
+	alone := newGroupTestMember("alone", groupTestSilent)
+	group, _ = newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, alone)
 	ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
 	_, err = group.Exchange(ctx, freshTestQuery())
 	cancel()
 	if err == nil {
 		t.Fatal("no error after the deadline")
 	}
-	if state := group.testMember("silent"); state.Failures != 0 || state.SetAside {
-		t.Fatalf("silent %+v after queries its callers gave up", state)
+	if state := group.testMember("alone"); state.Failures != 0 || state.SetAside {
+		t.Fatalf("alone %+v after a query cut by its caller's deadline", state)
 	}
-	if second.asked() != 0 {
-		t.Fatal("the second was asked for a query given up")
-	}
-
-	// the last step has the caller's whole deadline; when it was longer than the timeout of
-	// an attempt, the member had its time and failed
-	alone := newGroupTestMember("alone", groupTestSilent)
-	group, _ = newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, alone)
+	// when the deadline was longer than the timeout of an attempt, the member had its time
+	// and failed
 	ctx, cancel = context.WithTimeout(context.Background(), groupTestTiming.attemptMax+100*time.Millisecond)
 	startAt = time.Now()
 	_, err = group.Exchange(ctx, freshTestQuery())
@@ -579,6 +586,156 @@ func TestGroupCallerCancel(t *testing.T) {
 	}
 	if state := group.testMember("alone"); state.Failures != 1 {
 		t.Errorf("alone %+v, want one failure", state)
+	}
+}
+
+// groupTestQueryWithin asks the group as a caller that leaves callerTime does.
+func groupTestQueryWithin(group *GroupTransport, callerTime time.Duration) (string, time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), callerTime)
+	defer cancel()
+	startAt := time.Now()
+	response, err := group.Exchange(ctx, freshTestQuery())
+	return groupTestWho(response, err), time.Since(startAt)
+}
+
+// A caller that leaves less than two timeouts of an attempt: a step that is not the last one
+// has half of what the caller leaves, the steps after it the other half. A member that gave no
+// answer in that half has failed, and the rest are asked together, as after a whole timeout.
+// The time is the test's own (synctest).
+func TestGroupCallerShortOfTime(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testGroupCallerShortOfTime)
+}
+
+func testGroupCallerShortOfTime(t *testing.T) {
+	const (
+		callerTime  = 300 * time.Millisecond // an attempt of another group: groupTestTiming.attemptMax
+		answerDelay = 10 * time.Millisecond
+	)
+	// two members: the silent one has half of the caller's time, the last one the rest
+	silent, second := newGroupTestMember("silent", groupTestSilent), newGroupTestMember("second", groupTestAnswer(2, answerDelay))
+	group, _ := newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, silent, second)
+	who, elapsed := groupTestQueryWithin(group, callerTime)
+	require.Equal(t, "10.0.0.2", who)
+	require.Equal(t, callerTime/2+answerDelay, elapsed)
+	require.Equal(t, uint64(1), group.testMember("silent").Failures, "no answer in its half is a failure")
+	// the second such query sets the silent member aside, and the third does not wait for it
+	who, elapsed = groupTestQueryWithin(group, callerTime)
+	require.Equal(t, "10.0.0.2", who)
+	require.Equal(t, callerTime/2+answerDelay, elapsed)
+	require.True(t, group.testMember("silent").SetAside)
+	who, elapsed = groupTestQueryWithin(group, callerTime)
+	require.Equal(t, "10.0.0.2", who)
+	require.Equal(t, answerDelay, elapsed)
+
+	// a caller with two timeouts or more: the whole timeout, as a query of a device has it
+	silent, second = newGroupTestMember("silent", groupTestSilent), newGroupTestMember("second", groupTestAnswer(2, answerDelay))
+	group, _ = newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, silent, second)
+	who, elapsed = groupTestQueryWithin(group, 2*groupTestTiming.attemptMax)
+	require.Equal(t, "10.0.0.2", who)
+	require.Equal(t, groupTestTiming.attemptMax+answerDelay, elapsed)
+	// between one timeout and two: half of the caller's time; the whole timeout would leave
+	// the next member 5 ms
+	silent, second = newGroupTestMember("silent", groupTestSilent), newGroupTestMember("second", groupTestAnswer(2, answerDelay))
+	group, _ = newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, silent, second)
+	who, elapsed = groupTestQueryWithin(group, groupTestTiming.attemptMax+answerDelay/2)
+	require.Equal(t, "10.0.0.2", who)
+	require.Equal(t, (groupTestTiming.attemptMax+answerDelay/2)/2+answerDelay, elapsed)
+
+	// three members, the first two silent: after the half of the first the other two are
+	// asked together, and the one cut by the answer counts nothing
+	first, silent, third := newGroupTestMember("first", groupTestSilent), newGroupTestMember("silent", groupTestSilent), newGroupTestMember("third", groupTestAnswer(3, answerDelay))
+	group, output := newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, first, silent, third)
+	who, elapsed = groupTestQueryWithin(group, callerTime)
+	require.Equal(t, "10.0.0.3", who)
+	require.Equal(t, callerTime/2+answerDelay, elapsed)
+	require.Equal(t, uint64(1), group.testMember("first").Failures)
+	require.Zero(t, group.testMember("silent").Failures, "cut by the answer of the third")
+	require.True(t, output.has("server first gave no answer in 150ms, asking the other 2 together"), output.String())
+
+	// every member silent: the caller's deadline ends the query, and the last member, cut by
+	// it before its time, counts nothing
+	first, last := newGroupTestMember("first", groupTestSilent), newGroupTestMember("last", groupTestSilent)
+	group, _ = newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, first, last)
+	who, elapsed = groupTestQueryWithin(group, callerTime)
+	require.Equal(t, "error", who)
+	require.Equal(t, callerTime, elapsed)
+	require.Equal(t, uint64(1), group.testMember("first").Failures)
+	require.Zero(t, group.testMember("last").Failures)
+}
+
+// The name of a DNS server is looked up inside the turn of that server, which is an attempt of
+// the group it is a member of, through a group whose first member is silent: the second
+// member gives the address within the attempt, and the server by name answers. With the whole
+// timeout for the first member the attempt ended with it: the server by name failed, and
+// another member of its group answered (a stand, 2026-12-16: the server by name set aside
+// for 30 s at every start).
+func TestGroupInsideAnAttempt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testGroupInsideAnAttempt)
+}
+
+func testGroupInsideAnAttempt(t *testing.T) {
+	const lookupDelay, answerDelay = 5 * time.Millisecond, 20 * time.Millisecond
+	silentSource, source := newGroupTestMember("silent-source", groupTestSilent), newGroupTestMember("source", groupTestAnswer(9, lookupDelay))
+	resolver, _ := newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, silentSource, source)
+	connected := false
+	byName := newGroupTestMember("by-name", func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+		if !connected {
+			// its dialer: the name first, within what the caller leaves
+			name := new(mDNS.Msg)
+			name.SetQuestion("dns.example.", mDNS.TypeA)
+			_, err := resolver.Exchange(ctx, name)
+			if err != nil {
+				return nil, E.Cause(err, "lookup dns.example")
+			}
+			connected = true
+		}
+		return groupTestAnswer(1, answerDelay)(ctx, message)
+	})
+	other := newGroupTestMember("other", groupTestAnswer(2, 0))
+	list, _ := newGroupTest(t, nil, C.DNSGroupStrategyOrder, false, byName, other)
+	elapsed := groupTestExpect(t, list, "10.0.0.1")
+	require.Equal(t, groupTestTiming.attemptMax/2+lookupDelay+answerDelay, elapsed)
+	require.Zero(t, list.testMember("by-name").Failures)
+	require.Zero(t, other.asked())
+	require.Equal(t, uint64(1), resolver.testMember("silent-source").Failures)
+	// connected: the next queries do not look the name up
+	require.Equal(t, answerDelay, groupTestExpect(t, list, "10.0.0.1"))
+}
+
+// The safety net follows the members: the last member is no last step, it has half of what
+// the caller leaves and the provider the rest. With its whole timeout it took all of a caller
+// that left one timeout, and the provider was not asked.
+func TestGroupCallerShortOfTimeSafetyNet(t *testing.T) {
+	t.Parallel()
+	const callerTime = 2 * time.Second // real time: a second for the provider on a busy host
+	silent := newGroupTestMember("silent", groupTestSilent)
+	group, _ := newGroupTest(t, groupTestProviders(testResolver(t, mDNS.RcodeSuccess)), C.DNSGroupStrategyOrder, true, silent)
+	group.timing.attemptMax = callerTime
+	who, elapsed := groupTestQueryWithin(group, callerTime)
+	require.Equal(t, "1.2.3.4", who)
+	if elapsed < callerTime/2-50*time.Millisecond || elapsed >= callerTime {
+		t.Errorf("the provider answered after %v, want half of %v and its answer", elapsed, callerTime)
+	}
+	require.Equal(t, uint64(1), group.testMember("silent").Failures)
+
+	// three members: the first has half, the other two together half of the rest, the
+	// provider what is left
+	members := make([]adapter.DNSTransport, 3)
+	for index := range members {
+		members[index] = newGroupTestMember("m"+strconv.Itoa(index+1), groupTestSilent)
+	}
+	group, _ = newGroupTest(t, groupTestProviders(testResolver(t, mDNS.RcodeSuccess)), C.DNSGroupStrategyOrder, true, members...)
+	group.timing.attemptMax = callerTime
+	who, elapsed = groupTestQueryWithin(group, callerTime)
+	require.Equal(t, "1.2.3.4", who)
+	if elapsed < callerTime*3/4-50*time.Millisecond || elapsed >= callerTime {
+		t.Errorf("the provider answered after %v, want three quarters of %v and its answer", elapsed, callerTime)
+	}
+	for index := range members {
+		tag := "m" + strconv.Itoa(index+1)
+		require.Equal(t, uint64(1), group.testMember(tag).Failures, tag)
 	}
 }
 

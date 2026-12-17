@@ -80,6 +80,18 @@ func TestExtractExternalUIIntoEmptyDirectory(t *testing.T) {
 	require.Equal(t, []string{"assets/a.js", "index.html"}, listFiles(t, directory))
 }
 
+// An archive of a single file at its root is unpacked as it is: only an archive whose files
+// all lie in one folder loses that folder.
+func TestExtractExternalUIOneRootFile(t *testing.T) {
+	directory := servedDirectory(t)
+	archive := writeArchive(t, "index.html")
+	require.NoError(t, extractExternalUI(context.Background(), archive, directory))
+	require.Equal(t, []string{"index.html"}, listFiles(t, directory))
+	content, err := os.ReadFile(filepath.Join(directory, "index.html"))
+	require.NoError(t, err)
+	require.Equal(t, "new index.html", string(content))
+}
+
 // An archive that does not unpack leaves the files served as they were, and nothing of it.
 func TestExtractExternalUIKeepsServedOnFailure(t *testing.T) {
 	broken := filepath.Join(t.TempDir(), "broken.zip")
@@ -89,7 +101,6 @@ func TestExtractExternalUIKeepsServedOnFailure(t *testing.T) {
 		"a path out of the directory":   writeArchive(t, "index.html", "../escaped.js"),
 		"the name of the staging":       writeArchive(t, "index.html", externalUIStaging+"/a.js"),
 		"no files":                      writeArchive(t, "dist/"),
-		"one file in a single folder":   writeArchive(t, "index.html"),
 		"not an archive":                broken,
 	} {
 		t.Run(name, func(t *testing.T) {

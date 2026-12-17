@@ -38,6 +38,7 @@ func newTestFallbackGroup(t *testing.T, link, downloadLink string, outbounds, fa
 	for tag, delay := range delays {
 		group.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: time.Now(), Delay: delay})
 	}
+	group.tag = testGroupTag
 	// the results are those of a round (roundDone)
 	group.roundDone.Store(true)
 	settle(t, group)

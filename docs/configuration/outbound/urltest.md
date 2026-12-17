@@ -59,6 +59,12 @@ apply to both policies. Omitting the option preserves ordered selection.
 A `block` fallback remains terminal: healthy candidates before it compete by delay,
 and members after it cannot be selected.
 
+With `fastest`, a switch between healthy reserves leaves established connections
+alone. A return to a confirmed primary closes connections through the reserves
+after the next regular check. With `ordered`, returning to an earlier reserve
+also closes connections through lower-priority reserves after that check.
+Only connections of this group and the network that returned are affected.
+
 #### fallback_recovery
 
 Optional confirmation before a failed member is preferred again. Requires `fallbacks`.

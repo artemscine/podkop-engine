@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/sagernet/fswatch"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/domainset"
 	"github.com/sagernet/sing-box/common/ruletext"
@@ -31,7 +30,7 @@ type LocalRuleSet struct {
 	tag        string
 	content    atomic.Pointer[ruleSetContent]
 	fileFormat string
-	watcher    *fswatch.Watcher
+	path       string
 	access     sync.Mutex
 	closed     bool
 	callbacks  list.List[adapter.RuleSetUpdateCallback]
@@ -56,23 +55,11 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 	} else {
 		filePath := filemanager.BasePath(ctx, strings.ReplaceAll(options.LocalOptions.Path, C.RuleSetTagPlaceholder, tag))
 		filePath, _ = filepath.Abs(filePath)
-		err := ruleSet.reloadFile(filePath)
+		ruleSet.path = filePath
+		err := ruleSet.reloadFile()
 		if err != nil {
 			return nil, err
 		}
-		watcher, err := fswatch.NewWatcher(fswatch.Options{
-			Path: []string{filePath},
-			Callback: func(path string) {
-				uErr := ruleSet.reloadFile(path)
-				if uErr != nil {
-					logger.Error(E.Cause(uErr, "reload rule-set ", tag))
-				}
-			},
-		})
-		if err != nil {
-			return nil, err
-		}
-		ruleSet.watcher = watcher
 	}
 	return ruleSet, nil
 }
@@ -86,18 +73,21 @@ func (s *LocalRuleSet) String() string {
 }
 
 func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
-	if s.watcher != nil {
-		err := s.watcher.Start()
-		if err != nil {
-			s.logger.Error(E.Cause(err, "watch rule-set file"))
-		}
-	}
 	return nil
 }
 
-func (s *LocalRuleSet) reloadFile(path string) error {
+func (s *LocalRuleSet) updateOnce() {
+	err := s.reloadFile()
+	if err != nil {
+		s.logger.Error(E.Cause(err, "reload rule-set ", s.tag))
+	} else {
+		s.Cleanup()
+	}
+}
+
+func (s *LocalRuleSet) reloadFile() error {
 	// one big list at a time (podkop-engine, rule_set_heavy.go)
-	release, err := parseTurnOfFile(s.ctx, path)
+	release, err := parseTurnOfFile(s.ctx, s.path)
 	if err != nil {
 		return err
 	}
@@ -105,7 +95,7 @@ func (s *LocalRuleSet) reloadFile(path string) error {
 	var ruleSet option.PlainRuleSetCompat
 	switch s.fileFormat {
 	case C.RuleSetFormatSource, "":
-		content, err := filemanager.ReadFile(s.ctx, path)
+		content, err := filemanager.ReadFile(s.ctx, s.path)
 		if err != nil {
 			return err
 		}
@@ -115,7 +105,7 @@ func (s *LocalRuleSet) reloadFile(path string) error {
 		}
 
 	case C.RuleSetFormatBinary:
-		setFile, err := filemanager.Open(s.ctx, path)
+		setFile, err := filemanager.Open(s.ctx, s.path)
 		if err != nil {
 			return err
 		}
@@ -125,7 +115,7 @@ func (s *LocalRuleSet) reloadFile(path string) error {
 			return err
 		}
 	case C.RuleSetFormatText:
-		content, err := filemanager.ReadFile(s.ctx, path)
+		content, err := filemanager.ReadFile(s.ctx, s.path)
 		if err != nil {
 			return err
 		}
@@ -210,12 +200,11 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 }
 
 func (s *LocalRuleSet) Close() error {
-	err := common.Close(common.PtrOrNil(s.watcher))
 	s.access.Lock()
 	s.closed = true
 	s.content.Store(&ruleSetContent{})
 	s.access.Unlock()
-	return err
+	return nil
 }
 
 func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {

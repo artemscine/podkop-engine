@@ -394,22 +394,39 @@ func (m *Manager) DetectFlowsOf(tag string) (DetectFlowSample, bool) {
 	return copied, true
 }
 
-// CloseSilent closes the open connections through the outbound that have received nothing
-// since the time, and returns how many (podkop-engine): for a group that has left an outbound
-// that stopped answering. A connection that still receives is left alone.
-func (m *Manager) CloseSilent(outbound string, since time.Time) int {
-	var silent []Tracker
+// CloseThrough closes the open connections a group took through one of the members, and returns
+// how many (podkop-engine): for a group that has left a member that stopped answering, or come back
+// from its fallbacks. The chain of a connection names its outbounds from the one it went out through
+// to the one its rule named, so the member a group took it through is the tag right before the
+// group's own. That holds for any member: a server, a direct outbound, or a group whose connections
+// go out through any of its own members, and the connections another group took through the same
+// server are not those of this one. network is that of the connections, any when empty. With a
+// time, only those that have received nothing since are closed (one that never did counts from when
+// it was made); without, all of them.
+func (m *Manager) CloseThrough(group string, members []string, network string, silentSince time.Time) int {
+	var closing []Tracker
 	m.connections.Range(func(_ uuid.UUID, tracker Tracker) bool {
 		metadata := tracker.Metadata()
-		if metadata.Outbound == outbound && !metadata.LastDownload().After(since) {
-			silent = append(silent, tracker)
+		if (network == "" || metadata.Metadata.Network == network) && metadata.through(group, members) &&
+			(silentSince.IsZero() || !metadata.LastDownload().After(silentSince)) {
+			closing = append(closing, tracker)
 		}
 		return true
 	})
-	for _, tracker := range silent {
+	for _, tracker := range closing {
 		tracker.Close()
 	}
-	return len(silent)
+	return len(closing)
+}
+
+// through tells whether the connection went through the group by one of the members.
+func (m *TrackerMetadata) through(group string, members []string) bool {
+	for i := 1; i < len(m.Chain); i++ {
+		if m.Chain[i] == group && slices.Contains(members, m.Chain[i-1]) {
+			return true
+		}
+	}
+	return false
 }
 
 // DetectFlows returns what the block detector reads of the closed TCP connections, by outbound
